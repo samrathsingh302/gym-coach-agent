@@ -1,0 +1,21 @@
+# gym-coach-agent — Claude Code context
+
+> Scaffolded 05/11/2026 by /new-project. Keep under ~60 lines forever — global doctrine lives in `~/.claude/CLAUDE.md`, working md in `OneDrive\dev\repos\gym-coach-agent\`.
+
+## What this is
+B1 — a serverless RAG coaching agent on AWS over my own Hevy training log and open-access sports-science papers; every answer cited; recall@5, faithfulness and cost measured by CI. Stack per the spec: AWS eu-west-2, Lambda (ingest, retrieve, answer), S3, S3 Vectors, Bedrock, Terraform, one HTTPS endpoint. No code or entry points yet.
+Spec: `C:\Users\samra\OneDrive\dev\life\career\b1\SPEC.md` (SIGNED 05/11/2026). The full Hevy export (`life\career\b1\data\*.csv`) is personal data and stays out of git by default; only a 10-session sample may be committed (SPEC.md §4).
+
+## Run / build / test
+- build: `not yet — set by the first plan`
+- test: `not yet — set by the first plan`
+- run: `not yet — set by the first plan`
+
+## Fences
+- The full Hevy export is never committed without Samrath's say-so (SPEC.md §4); `data/` and `*.csv` are git-ignored.
+- £0 out of pocket: stop and ask before anything that could bill, and if credits fall below $50 (SPEC.md §6). Never OpenSearch Serverless (SPEC.md §4).
+- No secrets or AWS keys in the repo.
+
+## State
+- Current state = newest dated handoff in `vault\dev\repos\gym-coach-agent\handoffs\`; tasks in `vault\dev\repos\gym-coach-agent\tasks.md`.
+- Close every session with /session-close.
