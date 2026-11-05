@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import shutil
 from pathlib import Path
 
@@ -11,6 +12,8 @@ import pytest
 from gym_coach.chunk import MAX_CHARS, papers, sessions
 from gym_coach.models import (
     CITATION_RE,
+    FILTERABLE_LIMIT_BYTES,
+    TOTAL_LIMIT_BYTES,
     Chunk,
     Citation,
     e1rm,
@@ -73,7 +76,9 @@ def _write(path: Path, fields: list[str], rows: list[dict[str, str]]) -> Path:
 
 @pytest.fixture(scope="module")
 def chunks() -> list[Chunk]:
-    return sessions(WORKOUTS, SETS)
+    out, orphans = sessions(WORKOUTS, SETS)
+    assert orphans == []
+    return out
 
 
 @pytest.fixture
@@ -136,14 +141,20 @@ def test_an_e1rm_line_per_exercise(chunks):
         lines = c.text.splitlines()
         for ex in exercises:
             i = next(n for n, ln in enumerate(lines) if ln.startswith(f"{ex}: "))
-            assert lines[i + 1].startswith("  best set ") and "· e1RM (Epley) " in lines[i + 1]
+            assert lines[i + 1].startswith("  best set ")
+            # Round 2: an assisted exercise says "assisted" in place of its e1RM, nothing else does.
+            if "(Assisted)" in ex:
+                assert "· assisted " in lines[i + 1] and "e1RM (Epley)" not in lines[i + 1]
+            else:
+                assert "· e1RM (Epley) " in lines[i + 1]
         assert sum(ln.startswith("  best set ") for ln in lines) == len(exercises)
 
 
 def test_meta_exercises_and_best_populated(chunks):
     first = chunks[0]
     assert first.meta["exercises"][0] == "pull up assisted"
-    assert first.meta["best"]["pull up assisted"] == {"weight_kg": 27.5, "reps": 12, "e1rm_kg": 38.5}
+    # Round 2: the weight of an assisted exercise is assistance, so it carries no e1RM.
+    assert first.meta["best"]["pull up assisted"] == {"weight_kg": 27.5, "reps": 12, "e1rm_kg": None}
     assert first.meta["date"] == "2023-07-02" and first.meta["title"] == "Pull"
     assert first.meta["duration_min"] == 80 and first.meta["volume_kg"] == 5796.0
     for c in chunks:
@@ -159,7 +170,7 @@ def test_set_type_shown_when_not_normal(tmp_path):
     rows[0]["set_type"] = "warmup"
     _write(tmp_path / "s.csv", s_fields, rows)
     _write(tmp_path / "w.csv", w_fields, workouts[:1])
-    (c,) = sessions(tmp_path / "w.csv", tmp_path / "s.csv")
+    (c,), _ = sessions(tmp_path / "w.csv", tmp_path / "s.csv")
     assert "Pull Up (Assisted): 27.5×12 (warmup), 27.5×10, 27.5×10" in c.text
 
 
@@ -171,7 +182,7 @@ def test_same_date_and_title_stay_two_chunks(tmp_path):
     twin_sets = [dict(r, hevy_id=twin_id, reps="1") for r in set_rows if r["hevy_id"] == SAMPLE_IDS[0]]
     _write(tmp_path / "w.csv", w_fields, workouts + [twin])
     _write(tmp_path / "s.csv", s_fields, set_rows + twin_sets)
-    out = sessions(tmp_path / "w.csv", tmp_path / "s.csv")
+    out, _ = sessions(tmp_path / "w.csv", tmp_path / "s.csv")
     a, b = out[0], out[-1]
     assert len(out) == 11
     assert (a.meta["date"], a.meta["title"]) == (b.meta["date"], b.meta["title"])
@@ -192,11 +203,73 @@ def test_session_with_no_sets_still_appears(tmp_path):
     w_fields, workouts = _read(WORKOUTS)
     lone = dict(workouts[0], hevy_id="00000000-0000-4000-8000-000000000002", title="Rest walk")
     _write(tmp_path / "w.csv", w_fields, workouts + [lone])
-    out = sessions(tmp_path / "w.csv", SETS)
+    out, _ = sessions(tmp_path / "w.csv", SETS)
     assert len(out) == 11
     assert out[-1].id == f"hevy:{lone['hevy_id']}"
     assert out[-1].meta["exercises"] == [] and out[-1].meta["best"] == {}
     assert "No sets logged." in out[-1].text
+
+
+def _one_workout(tmp_path: Path, sets: list[dict[str, str]]) -> Chunk:
+    """Fixture session 1's workout row with the given set rows (fields filled from session 1)."""
+    w_fields, workouts = _read(WORKOUTS)
+    s_fields, set_rows = _read(SETS)
+    base = next(r for r in set_rows if r["hevy_id"] == SAMPLE_IDS[0])
+    _write(tmp_path / "w.csv", w_fields, workouts[:1])
+    _write(tmp_path / "s.csv", s_fields, [dict(base, **s) for s in sets])
+    (c,), orphans = sessions(tmp_path / "w.csv", tmp_path / "s.csv")
+    assert orphans == []
+    return c
+
+
+def test_best_set_is_picked_across_raw_names_that_normalise_alike(tmp_path):
+    c = _one_workout(
+        tmp_path,
+        [
+            {"exercise": "Bench Press (Dumbbell)", "set_index": "1", "weight_kg": "100", "reps": "5"},
+            {"exercise": "bench press dumbbell", "set_index": "1", "weight_kg": "50", "reps": "5"},
+        ],
+    )
+    assert c.meta["exercises"] == ["bench press dumbbell"]
+    assert c.meta["best"]["bench press dumbbell"] == {"weight_kg": 100.0, "reps": 5, "e1rm_kg": 116.5}
+    assert "Bench Press (Dumbbell): 100×5, 50×5\n  best set 100×5 · e1RM (Epley) 116.5 kg" in c.text
+
+
+def test_assisted_exercise_has_no_e1rm_and_least_assistance_is_best(chunks, tmp_path):
+    lines = chunks[0].text.splitlines()
+    i = lines.index("Pull Up (Assisted): 27.5×12, 27.5×10, 27.5×10")
+    assert lines[i + 1] == "  best set 27.5×12 · assisted (the weight is assistance; no e1RM)"
+    c = _one_workout(
+        tmp_path,
+        [
+            {"exercise": "Pull Up (Assisted)", "set_index": "1", "weight_kg": "40", "reps": "12"},
+            {"exercise": "Pull Up (Assisted)", "set_index": "2", "weight_kg": "20", "reps": "6"},
+            {"exercise": "Pull Up (Assisted)", "set_index": "3", "weight_kg": "20", "reps": "8"},
+        ],
+    )
+    assert c.meta["best"]["pull up assisted"] == {"weight_kg": 20.0, "reps": 8, "e1rm_kg": None}
+
+
+def test_sets_are_ordered_by_set_index(tmp_path):
+    c = _one_workout(
+        tmp_path,
+        [
+            {"exercise": "Shrug (Cable)", "set_index": "3", "weight_kg": "30", "reps": "10"},
+            {"exercise": "Shrug (Cable)", "set_index": "1", "weight_kg": "10", "reps": "10"},
+            {"exercise": "Shrug (Cable)", "set_index": "2", "weight_kg": "20", "reps": "10"},
+        ],
+    )
+    assert "Shrug (Cable): 10×10, 20×10, 30×10\n" in c.text
+
+
+def test_orphan_set_row_is_returned_not_dropped(tmp_path):
+    s_fields, set_rows = _read(SETS)
+    orphan = dict(set_rows[0], hevy_id="00000000-0000-4000-8000-000000000003")
+    _write(tmp_path / "s.csv", s_fields, set_rows + [orphan])
+    out, orphans = sessions(WORKOUTS, tmp_path / "s.csv")
+    assert orphans == [orphan]
+    assert [c.id for c in out] == [f"hevy:{i}" for i in SAMPLE_IDS]
+    assert all(orphan["hevy_id"] not in c.text for c in out)
 
 
 # --- papers -----------------------------------------------------------------------------------
@@ -218,6 +291,28 @@ def test_paper_ids_are_doi_numbered_and_deterministic(paper_dir):
     assert [c.id for c in out] == [f"doi:{A4_DOI}#{n}" for n in range(1, len(out) + 1)]
     again, _ = _papers(paper_dir)
     assert [(c.id, c.text) for c in again] == [(c.id, c.text) for c in out]
+
+
+# The A4 sample's chunk boundaries, pinned: gold citations will name these ordinals, so any
+# change to packing (target, split, heading rule) must go red here, not shift silently.
+A4_GOLDEN = [
+    ("doi:10.3390/sports9020032#1", "46f2ef47da4de1c1cbcfd3c34ae5cff8fa9a6f86f06da5172c76f15075892c37"),
+    ("doi:10.3390/sports9020032#2", "50fa20cfa03a6614dccb8384a82e26251ab79e24dff94eb6e53d06c1a6ce13fb"),
+    ("doi:10.3390/sports9020032#3", "132db617205282cc195f5d95c4f85407eec7be209fa527de83213d6de46b49e7"),
+    ("doi:10.3390/sports9020032#4", "1a0d2a11a4f8e58a49cfbf5f288ead10e7e7c05e4993e8de15bf7cdc124ebe61"),
+    ("doi:10.3390/sports9020032#5", "33833d1a03dec3930f61839677a252acaf19f141925934676ffffa3e6cef8869"),
+    ("doi:10.3390/sports9020032#6", "a5d5ec59b3fdaea0f57a5932bbfd2e426fffafeb95dc5952e4dcd07c106919c3"),
+    ("doi:10.3390/sports9020032#7", "48d8e992ae2be007aae60956a807be85b3076be431e24638abf858dd5e48d147"),
+    ("doi:10.3390/sports9020032#8", "8ca0cc60c72a80b88288c733bf0512e7932e39a1cd46e486ebf67a68501c142c"),
+    ("doi:10.3390/sports9020032#9", "45d665d08cf519a34500e0353dd3ac50f71aeb0be5620043d2687736f6a88d3a"),
+    ("doi:10.3390/sports9020032#10", "5225bb24ba8d37c00f46a9bc70d491a605cf3ca0ee1b234816c0dcbb3705a22c"),
+]
+
+
+def test_a4_chunk_boundaries_golden(paper_dir):
+    out, _ = _papers(paper_dir)
+    got = [(c.id, hashlib.sha256(c.text.encode("utf-8")).hexdigest()) for c in out]
+    assert got == A4_GOLDEN
 
 
 def test_paper_meta_from_corpus_row(paper_dir):
@@ -289,6 +384,19 @@ def test_citation_re_matches_both_labels(chunks, paper_dir):
     assert len(found) == 2
 
 
+def test_citation_re_takes_any_title_and_upper_case_uuid():
+    hevy_id = "00000000-0000-4000-8000-0000000000ab"
+    c = Chunk(id=f"hevy:{hevy_id}", source="hevy", text="", meta={"date": "2024-01-01", "title": "Push · A"})
+    m = CITATION_RE.fullmatch(c.label())
+    assert m and m["title"] == "Push · A" and m["hevy_id"] == hevy_id and m["date"] == "2024-01-01"
+    upper = f"2024-01-01 · Push · {hevy_id.upper()}"
+    m = CITATION_RE.fullmatch(upper)
+    assert m and m["hevy_id"] == hevy_id.upper()
+    # A date in prose before a label does not swallow it into a title.
+    (m,) = CITATION_RE.finditer(f"Since 2023-07-01 · I trained [{c.label()}].")
+    assert m["hevy"] == c.label()
+
+
 def test_citation_re_rejects_a_bare_doi():
     assert CITATION_RE.search(f"See {A4_DOI} for details.") is None
     assert CITATION_RE.search(f"doi:{A4_DOI}#3") is None
@@ -300,6 +408,27 @@ def test_epoch_days_e1rm_and_normalise():
     assert e1rm(100, 5) == 116.5  # 116.67 -> nearest 0.5
     assert e1rm(27.5, 12) == 38.5
     assert e1rm(None, 10) is None and e1rm(0, 10) is None and e1rm(50, None) is None
+    assert e1rm(11.25, 12) == 16.0  # exact Epley 15.75: a tie rounds half-UP
+
+
+def test_vector_metadata_over_the_s3_vectors_limits_raises(chunks, paper_dir):
+    names = [f"{n:02d}" + "x" * 110 for n in range(20)]
+    assert all(len(n.encode("utf-8")) == 112 for n in names)
+    wide = Chunk(
+        id="hevy:wide", source="hevy", text="t",
+        meta={"date": "2024-01-01", "date_epoch_days": 19723, "title": "T", "exercises": names},
+    )
+    with pytest.raises(ValueError, match=rf"hevy:wide.*{FILTERABLE_LIMIT_BYTES}"):
+        wide.to_vector_metadata()
+    long = Chunk(
+        id="hevy:long", source="hevy", text="t",
+        meta={"date": "2024-01-01", "date_epoch_days": 19723, "title": "x" * 41000, "exercises": []},
+    )
+    with pytest.raises(ValueError, match=rf"hevy:long.*{TOTAL_LIMIT_BYTES}"):
+        long.to_vector_metadata()
+    out, _ = _papers(paper_dir)
+    for c in chunks + out:
+        c.to_vector_metadata()  # every fixture chunk is inside both limits
     assert normalise_exercise("Incline Bench Press (Dumbbell)") == "incline bench press dumbbell"
     assert normalise_exercise("Trap 3-Raise") == "trap 3 raise"
 
