@@ -1,2 +1,11 @@
 data/
 *.csv
+!tests/fixtures/*.csv
+.venv/
+build/
+.terraform/
+*.tfstate
+*.tfstate.*
+__pycache__/
+.pytest_cache/
+eval/results/raw/
