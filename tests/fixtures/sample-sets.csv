@@ -1,0 +1,148 @@
+date,workout_title,exercise,set_index,set_type,weight_kg,reps,rpe,hevy_id
+2023-07-02,Pull,Pull Up (Assisted),1,normal,27.5,12,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Pull Up (Assisted),2,normal,27.5,10,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Pull Up (Assisted),3,normal,27.5,10,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Straight Arm Lat Pulldown (Cable),1,normal,17.5,14,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Straight Arm Lat Pulldown (Cable),2,normal,17.5,12,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Straight Arm Lat Pulldown (Cable),3,normal,17.5,12,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,One Arm Seated Row,1,normal,18,24,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,One Arm Seated Row,2,normal,18,24,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,One Arm Seated Row,3,normal,18,24,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Shrug (Cable),1,normal,40,10,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Shrug (Cable),2,normal,40,10,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Seated Incline Curl (Dumbbell),1,normal,16,13,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Seated Incline Curl (Dumbbell),2,normal,16,12,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Seated Incline Curl (Dumbbell),3,normal,16,10,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Rear Delt Reverse Fly (Machine),1,normal,42.5,12,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Rear Delt Reverse Fly (Machine),2,normal,42.5,10,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Rear Delt Reverse Fly (Machine),3,normal,42.5,8,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Preacher Curl (Machine),1,normal,20,10,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-07-02,Pull,Preacher Curl (Machine),2,normal,20,6,,47999d9b-4f00-4cba-9f55-2c15aa9b6ab7
+2023-08-03,Afternoon workout 💪,Incline Bench Press (Dumbbell),1,normal,25,15,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Incline Bench Press (Dumbbell),2,normal,45,12,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Incline Bench Press (Dumbbell),3,normal,45,9,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Pull Up (Assisted),1,normal,42.5,12,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Pull Up (Assisted),2,normal,42.5,12,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,One Arm Tricep Extension (Cable),1,normal,6.28,24,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,One Arm Tricep Extension (Cable),2,normal,6.25,24,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Seated Incline Curl (Dumbbell),1,normal,18,12,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Seated Incline Curl (Dumbbell),2,normal,18,8,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Lateral Raise (Dumbbell),1,normal,12,20,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Lateral Raise (Dumbbell),2,normal,12,20,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,External Rotations,1,normal,3,24,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,External Rotations,2,normal,3,20,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Trap 3-Raise,1,normal,3,10,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Trap 3-Raise,2,normal,3,10,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Powell Raise,1,normal,5,24,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,Powell Raise,2,normal,5,24,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,QL Extensio,1,normal,5,20,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-08-03,Afternoon workout 💪,QL Extensio,2,normal,5,20,,f13ac812-0bae-44ea-b994-fdf4b0c1e0c9
+2023-09-01,Push,Incline Bench Press (Dumbbell),1,normal,60,6,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Incline Bench Press (Dumbbell),2,normal,50,9,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,One Arm Tricep Extension (Cable),1,normal,8.75,28,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,One Arm Tricep Extension (Cable),2,normal,8.75,28,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Seated Shoulder Press (Machine),1,normal,35,12,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Seated Shoulder Press (Machine),2,normal,35,10,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Lateral Raise (Dumbbell),1,normal,16,13,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Lateral Raise (Dumbbell),2,normal,16,11,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Lateral Raise (Dumbbell),3,normal,12,20,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Butterfly (Pec Deck),1,normal,65,11,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Butterfly (Pec Deck),2,normal,65,5,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Triceps Extension (Cable),1,normal,16.25,13,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-09-01,Push,Triceps Extension (Cable),2,normal,16.25,10,,1d6d05f2-7b3b-49f7-b4fd-fc9023eecfe0
+2023-11-03,Upper,Incline Bench Press (Dumbbell),1,normal,48,10,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Incline Bench Press (Dumbbell),2,normal,44,9,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Seated Row (Machine),1,normal,65,15,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Seated Row (Machine),2,normal,75,5,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Skullcrusher (Barbell),1,normal,20,8,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Skullcrusher (Barbell),2,normal,20,8,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Pull Up (Assisted),1,normal,12.5,8,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Pull Up (Assisted),2,normal,12.5,8,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Seated Incline Curl (Dumbbell),1,normal,24,10,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Seated Incline Curl (Dumbbell),2,normal,24,10,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Lateral Raise (Dumbbell),1,normal,12,13,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Lateral Raise (Dumbbell),2,normal,12,11,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Rear Delt Reverse Fly (Machine),1,normal,20,20,,4d112bac-712f-4754-9a24-d4145380f584
+2023-11-03,Upper,Rear Delt Reverse Fly (Machine),2,normal,20,20,,4d112bac-712f-4754-9a24-d4145380f584
+2023-12-29,Push,Incline Bench Press (Dumbbell),1,normal,45,12,9,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Incline Bench Press (Dumbbell),2,normal,45,10,10,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Incline Bench Press (Dumbbell),3,normal,45,10,10,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Seated Shoulder Press (Machine),1,normal,27.5,8,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Seated Shoulder Press (Machine),2,normal,27.5,8,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Skullcrusher (Barbell),1,normal,15,13,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Skullcrusher (Barbell),2,normal,15,13,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Skullcrusher (Barbell),3,normal,15,12,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Lateral Raise (Dumbbell),1,normal,12,20,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Lateral Raise (Dumbbell),2,normal,12,20,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Lateral Raise (Dumbbell),3,normal,12,20,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Butterfly (Pec Deck),1,normal,57.5,15,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Butterfly (Pec Deck),2,normal,57.5,15,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,One Arm Tricep Extension (Cable),1,normal,5,28,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,One Arm Tricep Extension (Cable),2,normal,5,28,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Lateral Raise (Cable),1,normal,3.75,26,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Lateral Raise (Cable),2,normal,3.75,24,,1de04358-4d7f-4b67-90ec-54438858f305
+2023-12-29,Push,Lateral Raise (Cable),3,normal,3.75,20,,1de04358-4d7f-4b67-90ec-54438858f305
+2024-01-03,Push,Incline Bench Press (Dumbbell),1,normal,45,11,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Incline Bench Press (Dumbbell),2,normal,45,11,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Incline Bench Press (Dumbbell),3,normal,45,11,9,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Seated Shoulder Press (Machine),1,normal,20,10,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Seated Shoulder Press (Machine),2,normal,20,10,9,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Skullcrusher (Barbell),1,normal,17.5,8,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Skullcrusher (Barbell),2,normal,17.5,8,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Skullcrusher (Barbell),3,normal,17.5,9,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Lateral Raise (Dumbbell),1,normal,12,18,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Lateral Raise (Dumbbell),2,normal,12,16,,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Lateral Raise (Dumbbell),3,normal,12,14,,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Butterfly (Pec Deck),1,normal,57.5,12,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-01-03,Push,Butterfly (Pec Deck),2,normal,57.5,12,8,490663f2-8ea7-4816-84cf-f5953c15458c
+2024-02-01,Push,Incline Bench Press (Dumbbell),1,normal,60,9,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Incline Bench Press (Dumbbell),2,normal,60,9,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Incline Bench Press (Dumbbell),3,normal,60,7,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Seated Shoulder Press (Machine),1,normal,42.5,8,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Seated Shoulder Press (Machine),2,normal,37.5,10,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Seated Shoulder Press (Machine),3,normal,37.5,8,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Skullcrusher (Barbell),1,normal,20,12,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Skullcrusher (Barbell),2,normal,20,12,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Skullcrusher (Barbell),3,normal,20,12,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Lateral Raise (Dumbbell),1,normal,24,12,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Lateral Raise (Dumbbell),2,normal,24,12,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-02-01,Push,Lateral Raise (Dumbbell),3,normal,24,12,,a0b61d49-15d8-44ad-b0c0-380f36f502de
+2024-03-01,Pull,Pull Up,1,normal,,5,6,f22b85db-2b0b-4abe-812c-4cb714e10fee
+2024-03-01,Pull,Pull Up,2,normal,,5,6,f22b85db-2b0b-4abe-812c-4cb714e10fee
+2024-03-01,Pull,Pull Up,3,normal,,5,6,f22b85db-2b0b-4abe-812c-4cb714e10fee
+2024-03-01,Pull,Seated Incline Curl (Dumbbell),1,normal,30,10,8,f22b85db-2b0b-4abe-812c-4cb714e10fee
+2024-03-01,Pull,Seated Incline Curl (Dumbbell),2,normal,30,10,8,f22b85db-2b0b-4abe-812c-4cb714e10fee
+2024-03-01,Pull,Rear Delt Reverse Fly (Machine),1,normal,50,14,8,f22b85db-2b0b-4abe-812c-4cb714e10fee
+2024-03-01,Pull,Rear Delt Reverse Fly (Machine),2,normal,50,14,8,f22b85db-2b0b-4abe-812c-4cb714e10fee
+2024-04-01,Push,Incline Bench Press (Dumbbell),1,normal,55,10,8,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Incline Bench Press (Dumbbell),2,normal,55,10,9,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Incline Bench Press (Dumbbell),3,normal,55,10,10,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Incline Bench Press (Dumbbell),4,normal,55,7,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Triceps Extension (Cable),1,normal,16.25,15,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Triceps Extension (Cable),2,normal,16.25,20,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Triceps Extension (Cable),3,normal,18.75,11,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Triceps Extension (Cable),4,normal,18.75,12,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Lateral Raise (Dumbbell),1,normal,20,15,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Lateral Raise (Dumbbell),2,normal,20,12,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Lateral Raise (Cable),1,normal,6.25,24,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Lateral Raise (Cable),2,normal,6.25,24,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Chest Press (Machine),1,normal,37.5,12,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Chest Press (Machine),2,normal,37.5,12,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Chest Press (Machine),3,normal,37.5,11,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,Chest Press (Machine),4,normal,37.5,11,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,One Arm Tricep Extension (Cable),1,normal,6.25,30,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,One Arm Tricep Extension (Cable),2,normal,6.25,30,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,One Arm Tricep Extension (Cable),3,normal,6.25,24,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-04-01,Push,One Arm Tricep Extension (Cable),4,normal,6.25,24,,a3a720b8-4077-482b-bc2f-492d8728a687
+2024-05-03,Push,Incline Bench Press (Dumbbell),1,normal,70,5,9,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,Incline Bench Press (Dumbbell),2,normal,70,4,9.5,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,Incline Bench Press (Dumbbell),3,normal,55,10,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,Incline Bench Press (Dumbbell),4,normal,55,10,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,One Arm Tricep Extension (Cable),1,normal,6.25,20,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,One Arm Tricep Extension (Cable),2,normal,6.25,20,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,One Arm Tricep Extension (Cable),3,normal,6.25,16,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,One Arm Tricep Extension (Cable),4,normal,6.25,16,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,Incline Lateral Raise,1,normal,14,20,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,Incline Lateral Raise,2,normal,14,14,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,Incline Lateral Raise,3,normal,14,12,,8725c021-7269-451c-940a-b48e61f80eea
+2024-05-03,Push,Incline Lateral Raise,4,normal,12,18,,8725c021-7269-451c-940a-b48e61f80eea
