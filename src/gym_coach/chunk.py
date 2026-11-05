@@ -63,29 +63,47 @@ def _set_text(weight: float | None, reps: int | None, rpe: float | None, set_typ
     return text
 
 
-def _best(sets: list[dict[str, Any]]) -> dict[str, Any]:
+def _is_assisted(exercise: str) -> bool:
+    """``Pull Up (Assisted)``: the logged weight is assistance, so more weight is easier."""
+    return "assisted" in normalise_exercise(exercise).split()
+
+
+def _best(sets: list[dict[str, Any]], assisted: bool = False) -> dict[str, Any]:
+    with_reps = [s for s in sets if s["reps"] is not None]
     scored = [s for s in sets if s["e1rm"] is not None]
-    if scored:
+    if assisted:
+        # The most reps at the least assistance; an e1RM of the assistance means nothing.
+        top = min(with_reps, key=lambda s: (s["weight"] or 0, -s["reps"])) if with_reps else None
+    elif scored:
         top = max(scored, key=lambda s: s["e1rm"])
     else:
-        with_reps = [s for s in sets if s["reps"] is not None]
         top = max(with_reps, key=lambda s: s["reps"]) if with_reps else None
     if top is None:
         return {"weight_kg": None, "reps": None, "e1rm_kg": None}
     return {"weight_kg": top["weight"] or None, "reps": top["reps"], "e1rm_kg": top["e1rm"]}
 
 
-def _best_text(best: dict[str, Any]) -> str:
+def _best_text(best: dict[str, Any], assisted: bool = False) -> str:
     if best["reps"] is None:
         set_part = "–"
     else:
         set_part = f"{_fmt(best['weight_kg']) if best['weight_kg'] else 'bw'}×{best['reps']}"
+    if assisted:
+        return f"best set {set_part} · assisted (the weight is assistance; no e1RM)"
     kg = "n/a" if best["e1rm_kg"] is None else f"{_fmt(best['e1rm_kg'])} kg"
     return f"best set {set_part} · e1RM (Epley) {kg}"
 
 
-def sessions(workouts_csv: str | Path, sets_csv: str | Path) -> list[Chunk]:
-    """One chunk per workout in the workouts export, its sets joined on ``hevy_id``."""
+def sessions(
+    workouts_csv: str | Path, sets_csv: str | Path
+) -> tuple[list[Chunk], list[dict[str, str]]]:
+    """One chunk per workout in the workouts export, its sets joined on ``hevy_id``.
+
+    Returns ``(chunks, orphans)``: ``orphans`` are the set rows whose ``hevy_id`` names no workout
+    in the workouts export, returned as read so the caller can count and report them.
+    Sets are grouped by normalised exercise name (raw names in first-seen order, each raw name's
+    sets ordered by ``set_index``), so ``meta.best`` is the best over the whole group.
+    """
     w_fields, workouts = _read_csv(workouts_csv)
     s_fields, set_rows = _read_csv(sets_csv)
     for name, fields in (("sets", s_fields), ("workouts", w_fields)):
@@ -95,17 +113,25 @@ def sessions(workouts_csv: str | Path, sets_csv: str | Path) -> list[Chunk]:
                 "ticket 1b (two workouts can share a date and a title, so only hevy_id joins)"
             )
 
-    by_workout: dict[str, OrderedDict[str, list[dict[str, Any]]]] = {}
+    workout_ids = {w["hevy_id"] for w in workouts}
+    orphans: list[dict[str, str]] = []
+    # hevy_id -> normalised name -> raw name -> sets (file order until sorted below)
+    by_workout: dict[str, OrderedDict[str, OrderedDict[str, list[dict[str, Any]]]]] = {}
     for row in set_rows:
+        if row["hevy_id"] not in workout_ids:
+            orphans.append(row)
+            continue
         weight, reps = _num(row["weight_kg"]), _int(row["reps"])
         exercises = by_workout.setdefault(row["hevy_id"], OrderedDict())
-        exercises.setdefault(row["exercise"], []).append(
+        raw_names = exercises.setdefault(normalise_exercise(row["exercise"]), OrderedDict())
+        raw_names.setdefault(row["exercise"], []).append(
             {
+                "index": _int(row.get("set_index", "")),
                 "weight": weight,
                 "reps": reps,
                 "rpe": _num(row.get("rpe", "")),
                 "set_type": (row.get("set_type") or "normal").strip(),
-                "e1rm": e1rm(weight, reps),
+                "e1rm": None if _is_assisted(row["exercise"]) else e1rm(weight, reps),
             }
         )
 
@@ -123,17 +149,20 @@ def sessions(workouts_csv: str | Path, sets_csv: str | Path) -> list[Chunk]:
         ]
         names: list[str] = []
         best: dict[str, dict[str, Any]] = {}
-        for exercise, sets in by_workout.get(hevy_id, OrderedDict()).items():
-            norm = normalise_exercise(exercise)
-            if norm not in best:
-                names.append(norm)
-            ex_best = _best(sets)
-            best[norm] = ex_best
+        for norm, raw_names in by_workout.get(hevy_id, OrderedDict()).items():
+            sets = [
+                s
+                for raw_sets in raw_names.values()
+                for s in sorted(raw_sets, key=lambda s: (s["index"] is None, s["index"] or 0))
+            ]
+            assisted = _is_assisted(norm)
+            names.append(norm)
+            best[norm] = _best(sets, assisted)
             set_list = ", ".join(
                 _set_text(s["weight"], s["reps"], s["rpe"], s["set_type"]) for s in sets
             )
-            lines.append(f"{exercise}: {set_list}")
-            lines.append(f"  {_best_text(ex_best)}")
+            lines.append(f"{next(iter(raw_names))}: {set_list}")
+            lines.append(f"  {_best_text(best[norm], assisted)}")
         if not names:
             lines.append("No sets logged.")
         meta = {
@@ -146,7 +175,7 @@ def sessions(workouts_csv: str | Path, sets_csv: str | Path) -> list[Chunk]:
             "best": best,
         }
         chunks.append(Chunk(id=f"hevy:{hevy_id}", source="hevy", text="\n".join(lines), meta=meta))
-    return chunks
+    return chunks, orphans
 
 
 # --- papers -----------------------------------------------------------------------------------
