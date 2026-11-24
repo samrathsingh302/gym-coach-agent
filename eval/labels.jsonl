@@ -1,0 +1,1 @@
+# One labelled pair per line as JSON: {"id", "question_id", "sentence", "chunk_id", "supported": true|false} - format in eval/README.md. Empty until his 50 land (ticket 8).

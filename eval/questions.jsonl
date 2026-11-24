@@ -1,0 +1,1 @@
+# One question per line as JSON: {"id", "kind": "history"|"evidence"|"coaching", "question", "expect": "answer"|"refuse", "gold": ["<chunk id>", ...]} - format in eval/README.md. Empty until his 50 land (ticket 8).
