@@ -1,7 +1,8 @@
 """The answer Lambda behind the function URL (plan ticket 5): retrieve, answer, one usage object.
 
 ``POST`` JSON ``{question, kind?, since?, until?, exercise?, rerank?}`` -> 200 with the answer
-JSON; 400 on a missing question or a malformed field; 405 on another method; 500 with no stack
+JSON; 400 on a missing question, a malformed field, or a body that is not UTF-8 JSON (bad base64
+included); 405 on another method; 500 with no stack
 (the stack goes to the function's log). Each answered request writes ONE object
 ``s3://<GC_BUCKET>/eval/usage/<yyyy-mm-dd>/<request-id>.json`` — no append, no read-modify-write.
 Environment: ``GC_BUCKET``, ``GC_RETRIEVE_FN``, ``GC_ANSWER_MODEL``.
@@ -55,8 +56,15 @@ def _response(status: int, body: dict[str, Any]) -> dict[str, Any]:
 def parse_request(event: dict[str, Any]) -> dict[str, Any]:
     """The retrieve event from a function-URL request; raises ``BadRequest`` with the reason."""
     raw = event.get("body") or ""
-    if event.get("isBase64Encoded"):
-        raw = base64.b64decode(raw).decode("utf-8")
+    try:
+        if event.get("isBase64Encoded"):
+            raw = base64.b64decode(raw, validate=True).decode("utf-8")
+        elif isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        else:
+            raw.encode("utf-8")  # a lone surrogate is not UTF-8
+    except ValueError as exc:  # binascii.Error, UnicodeDecodeError, UnicodeEncodeError
+        raise BadRequest("body must be UTF-8 JSON") from exc
     try:
         body = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:

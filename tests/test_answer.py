@@ -193,3 +193,114 @@ def test_sentence_parsing_handles_decimals_bullets_and_citations_after_the_full_
         {"sentence": "That is all.", "citations": []},
     ]
     assert uncited == ["That is all."]
+
+
+# --- ticket 5b: the validator hardened before the live smoke -----------------------------------
+
+def _regenerated_then_refused(reply: str, *chunks) -> dict:
+    bedrock = FakeBedrock([text_reply(reply), text_reply(reply)])
+    out = answer("q", _retrieved(*(chunks or (S1, P1, P2))), bedrock, MODEL)
+    assert len(bedrock.converse_calls) == 2, reply
+    assert out["refused"] is True, reply
+    assert out["answer"] == [{"sentence": f"{REFUSAL}.", "citations": []}], reply
+    assert out["citations"] == [], reply
+    return out
+
+
+def test_a_refusal_typed_with_a_curly_apostrophe_is_refused_with_its_fixed_reason():
+    reply = f"I don’t have evidence for that. [reason:medical] [{S1.id}]"
+    bedrock = FakeBedrock([text_reply(reply)])
+    out = answer("q", _retrieved(S1, P1), bedrock, MODEL)
+    assert len(bedrock.converse_calls) == 1
+    assert out["refused"] is True
+    assert out["answer"] == [{"sentence": f"{REFUSAL}.", "citations": []},
+                             {"sentence": REASON_SENTENCES["medical"], "citations": []}]
+    assert out["citations"] == [] and [n["id"] for n in out["nearest"]] == [S1.id]
+
+
+def test_refusal_detection_normalises_quotes_case_and_whitespace():
+    for reply in (f"“I DON’T  have\n evidence   for THAT.” [reason:scope] [{P1.id}]",
+                  f"I donʼt have evidence for that. [reason:scope] [{P1.id}]",
+                  f"I don‘t have evidence for that. [reason:scope] [{P1.id}]"):
+        out = answer("q", _retrieved(S1, P1), FakeBedrock([text_reply(reply)]), MODEL)
+        assert out["refused"] is True, reply
+        assert [s["sentence"] for s in out["answer"]] == [f"{REFUSAL}.",
+                                                          REASON_SENTENCES["scope"]], reply
+
+
+def test_the_refusal_as_any_sentence_not_only_the_first_is_a_refusal():
+    for reply in (f"Sorry, I don't have evidence for that. [reason:medical] [{S1.id}]",
+                  (f"Your log shows 60 kg [{S1.id}]. I don't have evidence for that. "
+                   f"[reason:medical] [{S1.id}]")):
+        out = answer("q", _retrieved(S1, P1), FakeBedrock([text_reply(reply)]), MODEL)
+        assert out["refused"] is True, reply
+        assert out["answer"] == [{"sentence": f"{REFUSAL}.", "citations": []},
+                                 {"sentence": REASON_SENTENCES["medical"], "citations": []}], reply
+        assert "Sorry" not in str(out) and "60 kg" not in str(out["answer"]), reply
+
+
+def test_a_reply_of_only_citations_regenerates_then_refuses():
+    _regenerated_then_refused(f"[{P1.id}]")
+    _regenerated_then_refused(f"[{P1.id}] [{S1.id}]")
+    sentences, uncited = parse_answer(f"[{P1.id}]", {P1.id: 1})
+    assert len(uncited) == 1 and all(not s["sentence"] for s in sentences)
+
+
+def test_a_clause_after_a_semicolon_or_a_spaced_dash_is_judged_alone():
+    out = _regenerated_then_refused(f"Volume helps [{P1.id}]; creatine doubles strength.")
+    assert [n["id"] for n in out["nearest"]] == [S1.id, P1.id, P2.id]
+    for dash in ("—", "–", "-"):
+        reply = f"Volume helps [{P1.id}] {dash} creatine cures tendinitis."
+        _, uncited = parse_answer(reply, {P1.id: 1})
+        assert uncited == ["creatine cures tendinitis."], dash
+        _regenerated_then_refused(reply)
+
+
+def test_a_lower_case_start_after_a_full_stop_is_split_and_judged_alone():
+    reply = f"Volume helps [{P1.id}]. you should take creatine daily."
+    sentences, uncited = parse_answer(reply, {P1.id: 1})
+    assert sentences == [{"sentence": "Volume helps.", "citations": [P1.id]},
+                         {"sentence": "you should take creatine daily.", "citations": []}]
+    assert uncited == ["you should take creatine daily."]
+    _regenerated_then_refused(reply)
+
+
+def test_a_non_ascii_capital_start_is_split():
+    for start in ("Élevez la charge.", "Über-heavy singles work.", "Ωmega-3 heals joints."):
+        reply = f"Volume helps [{P1.id}]. {start}"
+        _, uncited = parse_answer(reply, {P1.id: 1})
+        assert uncited == [start], start
+    _regenerated_then_refused(f"Volume helps [{P1.id}]! Élevez la charge.")
+
+
+def test_decimals_and_abbreviations_do_not_split():
+    known = {S1.id: 1, P1.id: 1}
+    for text in (f"Best set 62.5 kg × 8 [{S1.id}].",
+                 f"Volume helps, e.g. more sets [{P1.id}].",
+                 f"Volume helps, E.G. more sets [{P1.id}].",
+                 f"Compound lifts, i.e. squats, work [{P1.id}].",
+                 f"Higher vs. lower volume differs [{P1.id}].",
+                 f"Squats, lunges, etc. all work [{P1.id}].",
+                 f"It took approx. ten weeks [{P1.id}].",
+                 f"Same result, cf. the earlier trial [{P1.id}].",
+                 f"Schoenfeld et al. found more growth [{P1.id}].",
+                 f"See trial no. 3 for details [{P1.id}].",
+                 f"As in Fig. 2 the curve rises [{P1.id}]."):
+        sentences, uncited = parse_answer(text, known)
+        assert len(sentences) == 1 and uncited == [], text
+
+
+def test_a_fully_cited_multi_sentence_answer_still_passes_unchanged():
+    reply = (f"You pressed 62.5 kg for 8 on 20/11 [{S1.id}]. more weekly sets, e.g. 10 or more, "
+             f"helped growth [{P1.id}]; protein helps too [{P2.id}]. Élevez la charge [{S1.id}].")
+    bedrock = FakeBedrock([text_reply(reply)])
+    out = answer("q", _retrieved(S1, P1, P2), bedrock, MODEL)
+    assert len(bedrock.converse_calls) == 1 and out["refused"] is False
+    assert out["answer"] == [
+        {"sentence": "You pressed 62.5 kg for 8 on 20/11.", "citations": [S1.id]},
+        {"sentence": "more weekly sets, e.g. 10 or more, helped growth", "citations": [P1.id]},
+        {"sentence": "protein helps too.", "citations": [P2.id]},
+        {"sentence": "Élevez la charge.", "citations": [S1.id]},
+    ]
+    assert [c["id"] for c in out["citations"]] == [S1.id, P1.id, P2.id]
+    assert out["nearest"] == []

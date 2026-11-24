@@ -1,12 +1,23 @@
-"""The answer step (plan ticket 5): one Converse call, then the citation rule enforced in code.
+"""The answer step (plan ticket 5, hardened by 5b): one Converse call, then the citation rule in code.
 
 The answer is split into sentences; each ``[id]`` is mapped to a passed passage id and unknown ids
-are dropped. A sentence left with no citation triggers ONE regeneration that names the offending
-sentences; if the second answer still has one, the answer flips to a refusal carrying the nearest
-passages. A reply that starts with the refusal sentence is the model refusing; the refusal is
-SIGNALLED by a ``[reason:medical|scope|unsupported]`` tag, never narrated, so the result is the
-refusal sentence plus the tag's FIXED sentence from ``prompts.REASON_SENTENCES`` and no other word
-of the model's text. Empty passages refuse with retrieve's ``nearest`` and no model call.
+are dropped. A sentence left with no citation, or with no text once its citations are removed (a
+reply of only ``[id]``), triggers ONE regeneration that names the offending sentences; if the
+second answer still has one, the answer flips to a refusal carrying the nearest passages.
+
+The sentence unit: a line splits at ``;``, at `` — `` / `` – `` / `` - `` between clauses, and after
+``. ! ?`` (with any closing quote, bracket or ``*`` and any trailing ``[id]`` groups) followed by
+whitespace, whatever the next character's case or script — except after the abbreviations
+``e.g. i.e. vs. etc. approx. cf. al. no. fig.`` (any case). A decimal point between digits is never
+followed by whitespace, so ``62.5 kg`` is one unit. Text inside ``[...]`` never splits. The splitter
+does NOT fail closed: an under-split lets an uncited clause ride on a cited one, so it errs towards
+over-splitting, which only ever costs an answer (an uncited fragment regenerates, then refuses).
+
+A reply in which the refusal sentence appears anywhere (compared after normalising typographic
+quotes, case and runs of whitespace) is the model refusing; the refusal is SIGNALLED by a
+``[reason:medical|scope|unsupported]`` tag, never narrated, so the result is the refusal sentence
+plus the tag's FIXED sentence from ``prompts.REASON_SENTENCES`` and no other word of the model's
+text. Empty passages refuse with retrieve's ``nearest`` and no model call.
 """
 
 from __future__ import annotations
@@ -29,9 +40,19 @@ NEAREST = 3
 
 _CITE_RE = re.compile(r"\[([^\[\]\n]+)\]")
 _BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
-# A sentence ends at . ! ? (or after its trailing [id] group) when the next one starts with a
-# capital, a digit, a quote or a bracket; "12.5 kg" and "e.g. the" do not split.
-_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"“'(*])|(?<=\])\s+(?=[A-Z0-9\"“'(*])")
+_MASKED = "x"  # every [...] group is masked to [xxx] before splitting, so ids never split
+_ABBREVIATIONS = ("e.g", "i.e", "vs", "etc", "approx", "cf", "al", "no", "fig")
+_NOT_ABBREVIATION = "".join(rf"(?<!\b(?i:{re.escape(a)}))" for a in _ABBREVIATIONS)
+# Boundaries (see the module docstring): a terminal . ! ? with its closing marks and trailing
+# [id] groups, then whitespace (the groups stay on the left); a ; or a spaced dash (consumed); and,
+# as in ticket 5, whitespace after a ] before a capital, a digit, a quote or a bracket.
+_BOUNDARY_RE = re.compile(
+    rf"(?:[!?]|{_NOT_ABBREVIATION}\.)[\"'”’)*]*(?P<cites>(?:\s*\[{_MASKED}+\])*)\s+"
+    r"|(?P<sep>\s*;\s*|\s+[—–-]\s+)"
+    r"|(?<=\])\s+(?=[A-Z0-9\"“'(*])"
+)
+_QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "“": '"', "”": '"'})
+_NO_TEXT = "(citations with no sentence)"
 _TOKEN_SPLIT_RE = re.compile(r"\s*[,;]\s*|\s+")
 _REASON_RE = re.compile(r"\[\s*reason\s*:\s*([A-Za-z_-]+)\s*\]", re.IGNORECASE)
 
@@ -45,18 +66,41 @@ def _ids_in(content: str, known: dict[str, Any]) -> tuple[list[str], list[str]]:
     return [t for t in tokens if t in known], [t for t in tokens if t not in known]
 
 
+def _split_line(line: str) -> list[str]:
+    masked = _CITE_RE.sub(lambda m: "[" + _MASKED * (len(m.group(0)) - 2) + "]", line)
+    parts: list[str] = []
+    start = 0
+    for m in _BOUNDARY_RE.finditer(masked):
+        if m.group("sep") is not None:
+            end = m.start()
+        elif m.group("cites") is not None:
+            end = m.end("cites")
+        else:
+            end = m.start()
+        parts.append(line[start:end])
+        start = m.end()
+    parts.append(line[start:])
+    return [p.strip() for p in parts if p.strip()]
+
+
 def split_sentences(text: str) -> list[str]:
     out: list[str] = []
     for line in text.splitlines():
         line = _BULLET_RE.sub("", line).strip()
         if line:
-            out.extend(s.strip() for s in _SPLIT_RE.split(line) if s.strip())
+            out.extend(_split_line(line))
     return out
+
+
+def _has_text(sentence: str) -> bool:
+    return re.search(r"\w", sentence) is not None
 
 
 def parse_answer(text: str, known: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """``(sentences, uncited)``: each ``{sentence, citations}`` with only known ids kept, and the
-    sentences left with none. A fragment that is only citations joins the sentence before it."""
+    sentences left with no known id or no text. A fragment with no text (only citations or
+    punctuation) joins the sentence before it; with none before it, it is a sentence with no text,
+    so it is uncited."""
     sentences: list[dict[str, Any]] = []
     for raw in split_sentences(text):
         cited: list[str] = []
@@ -66,16 +110,25 @@ def parse_answer(text: str, known: dict[str, Any]) -> tuple[list[dict[str, Any]]
                     cited.append(i)
         bare = " ".join(_CITE_RE.sub(" ", raw).split())
         bare = re.sub(r"\s+([.!?,;:])", r"\1", bare)
-        if not bare.strip(" .!?,;:") and sentences:
+        if not _has_text(bare) and sentences:
             sentences[-1]["citations"] += [i for i in cited if i not in sentences[-1]["citations"]]
             continue
         sentences.append({"sentence": bare, "citations": cited})
-    uncited = [s["sentence"] for s in sentences if not s["citations"]]
+    uncited = [
+        s["sentence"] if _has_text(s["sentence"]) else _NO_TEXT
+        for s in sentences
+        if not s["citations"] or not _has_text(s["sentence"])
+    ]
     return sentences, uncited
 
 
+def _normalise(text: str) -> str:
+    return " ".join(text.translate(_QUOTES).lower().split())
+
+
 def is_refusal(text: str) -> bool:
-    return text.strip().lstrip("\"“'*").lower().startswith(REFUSAL.lower())
+    """The refusal sentence as any sentence of the reply (or inside one: "Sorry, I don't …")."""
+    return _normalise(REFUSAL) in _normalise(text)
 
 
 def refusal_reason(text: str) -> str:
