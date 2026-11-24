@@ -3,8 +3,10 @@
 The answer is split into sentences; each ``[id]`` is mapped to a passed passage id and unknown ids
 are dropped. A sentence left with no citation triggers ONE regeneration that names the offending
 sentences; if the second answer still has one, the answer flips to a refusal carrying the nearest
-passages. A reply that starts with the refusal sentence is the model refusing (medical, out of
-scope, unsupported) and is returned as refused. Empty passages refuse without any model call.
+passages. A reply that starts with the refusal sentence is the model refusing; the refusal is
+SIGNALLED by a ``[reason:medical|scope|unsupported]`` tag, never narrated, so the result is the
+refusal sentence plus the tag's FIXED sentence from ``prompts.REASON_SENTENCES`` and no other word
+of the model's text. Empty passages refuse with retrieve's ``nearest`` and no model call.
 """
 
 from __future__ import annotations
@@ -12,7 +14,14 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from gym_coach.prompts import REFUSAL, SYSTEM_PROMPT, regenerate_message, render_passages
+from gym_coach.prompts import (
+    REASON_SENTENCES,
+    REASON_TAGS,
+    REFUSAL,
+    SYSTEM_PROMPT,
+    regenerate_message,
+    render_passages,
+)
 
 MAX_TOKENS = 1500
 SNIPPET_CHARS = 280
@@ -24,6 +33,7 @@ _BULLET_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+")
 # capital, a digit, a quote or a bracket; "12.5 kg" and "e.g. the" do not split.
 _SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"“'(*])|(?<=\])\s+(?=[A-Z0-9\"“'(*])")
 _TOKEN_SPLIT_RE = re.compile(r"\s*[,;]\s*|\s+")
+_REASON_RE = re.compile(r"\[\s*reason\s*:\s*([A-Za-z_-]+)\s*\]", re.IGNORECASE)
 
 
 def _ids_in(content: str, known: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -66,6 +76,13 @@ def parse_answer(text: str, known: dict[str, Any]) -> tuple[list[dict[str, Any]]
 
 def is_refusal(text: str) -> bool:
     return text.strip().lstrip("\"“'*").lower().startswith(REFUSAL.lower())
+
+
+def refusal_reason(text: str) -> str:
+    """The first ``[reason:<tag>]`` in a refusal; absent or unknown is ``unsupported``."""
+    m = _REASON_RE.search(text)
+    tag = m.group(1).lower() if m else "unsupported"
+    return tag if tag in REASON_TAGS else "unsupported"
 
 
 def _brief(p: dict[str, Any]) -> dict[str, Any]:
@@ -137,7 +154,8 @@ def answer(
     usage = _usage(retrieved)
     refusal = [{"sentence": f"{REFUSAL}.", "citations": []}]
     if not passages:
-        return _result(question, kind, True, refusal, {}, [], usage)
+        nearest = (retrieved.get("nearest") or [])[:NEAREST]
+        return _result(question, kind, True, refusal, {}, nearest, usage)
 
     by_id = {p["id"]: p for p in passages}
     messages: list[dict[str, Any]] = [
@@ -147,9 +165,11 @@ def answer(
         text = _converse(client, model_id, messages, usage)
         sentences, uncited = parse_answer(text, by_id)
         if is_refusal(text):
+            # Signalled, never narrated: only the refusal and the tag's fixed sentence are kept.
             named = [by_id[i] for s in sentences for i in s["citations"]]
             nearest = list({p["id"]: p for p in named}.values()) or passages[:NEAREST]
-            reason = [{"sentence": s["sentence"], "citations": []} for s in sentences[1:]]
+            fixed = REASON_SENTENCES.get(refusal_reason(text))
+            reason = [{"sentence": fixed, "citations": []}] if fixed else []
             return _result(question, kind, True, refusal + reason, by_id, nearest[:NEAREST], usage)
         if sentences and not uncited:
             return _result(question, kind, False, sentences, by_id, [], usage)

@@ -259,6 +259,70 @@ def test_evidence_with_nothing_over_the_threshold_returns_no_passages():
     assert out["passages"] == []
 
 
+# --- nearest (round 2) ------------------------------------------------------------------------
+
+BELOW = [(paper(i), s) for i, s in enumerate([0.31, 0.27, 0.22, 0.18, 0.05])]
+
+
+def test_evidence_under_the_threshold_returns_the_top_below_hits_as_nearest_from_one_query():
+    deps = make_deps([], hits=BELOW)
+    out = retrieve({"question": "Do cold plunges help growth?", "kind": "evidence"}, deps)
+    assert out["passages"] == []
+    assert [(n["id"], n["score"]) for n in out["nearest"]] == [
+        (paper(0).id, 0.31), (paper(1).id, 0.27), (paper(2).id, 0.22)]
+    assert out["nearest"][0] == {"id": paper(0).id, "label": paper(0).label(), "source": "paper",
+                                 "snippet": paper(0).text, "score": 0.31}
+    assert len(deps.index.calls) == 1 and len(deps.bedrock.embed_calls) == 1  # no second query
+    json.dumps(out)
+
+
+def test_coaching_with_no_sessions_and_no_paper_over_the_threshold_returns_nearest_papers():
+    deps = make_deps(twelve_week_sessions(), hits=BELOW)
+    out = retrieve({"question": "q", "kind": "coaching", "exercise": "zercher squat"}, deps)
+    assert out["passages"] == []
+    assert [n["id"] for n in out["nearest"]] == [paper(0).id, paper(1).id, paper(2).id]
+    assert len(deps.index.calls) == 1
+
+
+def test_a_history_filter_that_selects_nothing_returns_dense_nearest_sessions():
+    sessions = twelve_week_sessions()
+    never = "Show my zercher squat over the last 12 weeks"
+    old = session(500, TODAY - timedelta(days=800), ["front squat barbell"])
+    hits = [(paper(1), 0.9), (old, 0.52), (sessions[0], 0.44), (sessions[1], 0.41),
+            (sessions[2], 0.40)]
+    deps = make_deps(sessions, hits=hits)
+    out = retrieve({"question": never, "kind": "history", "since": "2026-09-01",
+                    "exercise": "zercher squat"}, deps)
+    assert out["passages"] == []
+    (call,) = deps.index.calls
+    assert call["filter"] == {"source": {"$eq": "hevy"}}  # sessions only, no date floor
+    assert [n["id"] for n in out["nearest"]] == [old.id, sessions[0].id, sessions[1].id]
+    assert all(n["source"] == "hevy" for n in out["nearest"])
+    assert deps.bedrock.embed_calls[0]["inputText"] == never  # the question itself
+    assert out["usage"]["embed_tokens"] == 7 and out["usage"]["model_ids"] == [EMBED]
+
+
+def test_nearest_is_empty_whenever_passages_exist():
+    deps = make_deps([], hits=PAPER_HITS)
+    assert retrieve({"question": "q", "kind": "evidence"}, deps)["nearest"] == []
+    deps = make_deps(twelve_week_sessions(), hits=PAPER_HITS)
+    out = retrieve({"question": "q", "kind": "history", "exercise": "incline"}, deps)
+    assert out["passages"] and out["nearest"] == []
+    assert deps.index.calls == []  # a filter that selected something makes no dense query
+    out = retrieve({"question": "q", "kind": "coaching", "exercise": "incline"}, deps)
+    assert out["passages"] and out["nearest"] == []
+    deps = make_deps(twelve_week_sessions(), hits=BELOW)  # sessions, no paper over the threshold
+    out = retrieve({"question": "q", "kind": "coaching", "exercise": "incline"}, deps)
+    assert out["passages"] and out["nearest"] == []
+
+
+def test_nearest_is_empty_when_nothing_came_back():
+    deps = make_deps([], hits=[])
+    assert retrieve({"question": "q", "kind": "evidence"}, deps)["nearest"] == []
+    out = retrieve({"question": "q", "kind": "history", "exercise": "zercher"}, deps)
+    assert out["passages"] == [] and out["nearest"] == []
+
+
 # --- coaching ---------------------------------------------------------------------------------
 
 def test_coaching_keeps_at_least_two_papers_in_the_first_five_sessions_first():

@@ -13,6 +13,11 @@ in the event override the plan's. A relative window ("last 12 weeks") comes back
   ``COACHING_SESSIONS_IN_TOP5`` of them in the first five, and at least two papers in the first
   five whenever any paper passes the threshold.
 
+``nearest`` (round 2) is filled ONLY when ``passages`` is empty, so a refusal can show the nearest
+thing there is: at most 3 below-threshold paper hits of the same dense query (``evidence``, and
+``coaching`` with nothing), or, for a ``history`` filter that selected nothing, one dense query for
+the question over ``source = hevy`` with no date floor. Otherwise ``[]``.
+
 A passage's ``snippet`` is the whole chunk text (chunks are bounded at 2,400 characters by the
 chunker), since the answer model reads it; ``score`` is ``None`` for a deterministic pick.
 Environment: ``GC_BUCKET``, ``GC_VECTOR_BUCKET``, ``GC_INDEX``, ``GC_EMBED_MODEL``,
@@ -41,6 +46,7 @@ HISTORY_FALLBACK_DAYS = 365
 COACHING_SESSIONS_IN_TOP5 = 3
 COACHING_MIN_PAPERS_IN_TOP5 = 2
 PLAN_MAX_TOKENS = 300
+NEAREST = 3
 
 
 def _last_sunday(year: int, month: int) -> date:
@@ -167,9 +173,20 @@ def _dense(
     return deps.index.query(vector, top_k, filter)
 
 
-def _papers(query: str, top_k: int, deps: Deps, usage: dict[str, Any]) -> list[dict[str, Any]]:
+def _near(chunk: Chunk, score: float) -> dict[str, Any]:
+    return {"id": chunk.id, "label": chunk.label(), "source": chunk.source,
+            "snippet": chunk.text, "score": score}
+
+
+def _papers(
+    query: str, top_k: int, deps: Deps, usage: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """``(passages, below)``: the hits at or over the threshold, and the best ``NEAREST``
+    under it from the same query (the refusal's "nearest thing it has")."""
     hits = _dense(query, {"source": {"$eq": "paper"}}, top_k, deps, usage)
-    return [_passage(c, s) for c, s in hits if s >= deps.min_similarity]
+    passing = [_passage(c, s) for c, s in hits if s >= deps.min_similarity]
+    below = [_near(c, s) for c, s in hits if s < deps.min_similarity][:NEAREST]
+    return passing, below
 
 
 def _sessions(plan: dict[str, Any], deps: Deps) -> list[dict[str, Any]]:
@@ -217,23 +234,33 @@ def retrieve(event: dict[str, Any], deps: Deps) -> dict[str, Any]:
     if plan["since"] and not plan["until"]:
         plan["until"] = deps.today().isoformat()
 
+    nearest: list[dict[str, Any]] = []
     if plan["kind"] == "history":
         if plan["since"] or plan["until"] or plan["exercise"]:
             passages = _sessions(plan, deps)
+            if not passages:
+                # The filter selected nothing (e.g. a lift never logged): the nearest sessions by
+                # one dense query for the question, no date floor.
+                hevy_only = {"source": {"$eq": "hevy"}}
+                hits = _dense(question, hevy_only, NEAREST, deps, usage)
+                nearest = [_near(c, s) for c, s in hits[:NEAREST]]
         else:
             floor = epoch_days(deps.today().isoformat()) - HISTORY_FALLBACK_DAYS
             hevy = {"$and": [{"source": {"$eq": "hevy"}}, {"date_epoch_days": {"$gte": floor}}]}
             passages = [_passage(c, s) for c, s in _dense(plan["query"], hevy, top_k, deps, usage)]
     elif plan["kind"] == "evidence":
-        passages = _papers(plan["query"], top_k, deps, usage)
+        passages, below = _papers(plan["query"], top_k, deps, usage)
+        nearest = [] if passages else below
     else:
-        passages = coaching_order(
-            _sessions(plan, deps), _papers(plan["query"], top_k, deps, usage), top_k
-        )
+        papers, below = _papers(plan["query"], top_k, deps, usage)
+        passages = coaching_order(_sessions(plan, deps), papers, top_k)
+        nearest = [] if passages else below
 
     requested = bool(event.get("rerank", False))
     return {
         "passages": passages,
+        # Only when passages is empty: at most NEAREST candidates that did not qualify.
+        "nearest": nearest,
         "plan": plan,
         # Applied from ticket 9; until then a request is recorded, never silently claimed.
         "rerank": {"requested": requested, "applied": False, "model": None, "error": None},

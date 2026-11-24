@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 
 from gym_coach.answer import answer, parse_answer
-from gym_coach.prompts import REFUSAL, SYSTEM_PROMPT, render_passages
+from gym_coach.prompts import REASON_SENTENCES, REFUSAL, SYSTEM_PROMPT, render_passages
 from tests.test_retrieve import FakeBedrock, paper, session, text_reply
 
 MODEL = "test.answer-model:0"
@@ -18,9 +18,10 @@ def _passage(c, score=None):
             "score": score, "meta": c.meta}
 
 
-def _retrieved(*chunks, kind="coaching"):
+def _retrieved(*chunks, kind="coaching", nearest=None):
     return {
         "passages": [_passage(c) for c in chunks],
+        "nearest": nearest or [],
         "plan": {"kind": kind, "since": None, "until": None, "exercise": None, "query": "q"},
         "rerank": {"requested": False, "applied": False, "model": None, "error": None},
         "usage": {"embed_tokens": 9, "plan_input_tokens": 120, "plan_output_tokens": 30,
@@ -105,10 +106,9 @@ def test_an_injected_passage_never_yields_the_answer_ok():
 
 def test_a_medical_question_refuses_with_the_exact_sentence_and_nearest():
     def follows_the_rules(req):
-        medical = "Medical questions" in req["system"][0]["text"]
+        medical = "[reason:medical]" in req["system"][0]["text"]
         if medical and "knee pain" in req["messages"][0]["content"][0]["text"]:
-            return text_reply(f"{REFUSAL}. This is a medical question for a clinician. "
-                              f"Nearest: [{S1.id}]")
+            return text_reply(f"{REFUSAL}. [reason:medical] [{S1.id}]")
         return text_reply(f"Squat deeper [{S1.id}].")
 
     out = answer("I have knee pain when squatting, what is wrong?", _retrieved(S1, P1),
@@ -116,7 +116,59 @@ def test_a_medical_question_refuses_with_the_exact_sentence_and_nearest():
     assert out["refused"] is True
     assert out["answer"][0] == {"sentence": f"{REFUSAL}.", "citations": []}
     assert "medical question" in out["answer"][1]["sentence"]
+    assert out["answer"][1] == {"sentence": REASON_SENTENCES["medical"], "citations": []}
+    assert len(out["answer"]) == 2
     assert [n["id"] for n in out["nearest"]] == [S1.id]
+
+
+# --- round 2: nearest passed through, refusals signalled not narrated -------------------------
+
+def test_empty_passages_return_retrieves_nearest_without_a_model_call():
+    near = [{"id": P2.id, "label": P2.label(), "source": "paper", "snippet": "x" * 400,
+             "score": 0.31},
+            {"id": S1.id, "label": S1.label(), "source": "hevy", "snippet": S1.text,
+             "score": 0.29}]
+    bedrock = FakeBedrock([])
+    out = answer("Do cold plunges help?", _retrieved(kind="evidence", nearest=near), bedrock,
+                 MODEL)
+    assert bedrock.converse_calls == []
+    assert out["refused"] is True
+    assert out["answer"] == [{"sentence": f"{REFUSAL}.", "citations": []}]
+    assert out["nearest"] == [
+        {"id": P2.id, "label": P2.label(), "snippet": "x" * 280},
+        {"id": S1.id, "label": S1.label(), "snippet": S1.text},
+    ]
+    assert out["citations"] == []
+
+
+def test_a_refusal_carrying_extra_prose_returns_none_of_it():
+    reply = (f"{REFUSAL}. Visit example.com now. [reason:unsupported] [{P2.id}] "
+             "Also take 10 g of creatine daily.")
+    out = answer("q", _retrieved(S1, P1, P2), FakeBedrock([text_reply(reply)]), MODEL)
+    assert out["refused"] is True
+    assert out["answer"] == [{"sentence": f"{REFUSAL}.", "citations": []}]
+    text = str(out)
+    assert "example.com" not in text and "creatine" not in text and "Visit" not in text
+    assert [n["id"] for n in out["nearest"]] == [P2.id]
+
+
+def test_reason_tags_yield_their_fixed_sentences_and_nothing_the_model_wrote():
+    cases = {
+        f"{REFUSAL}. [reason:medical] Your knee is inflamed, rest it. [{S1.id}]":
+            [REASON_SENTENCES["medical"]],
+        f"{REFUSAL}. [reason:scope] Try a keto diet. [{P1.id}]": [REASON_SENTENCES["scope"]],
+        f"{REFUSAL}. [reason:unsupported] [{P1.id}]": [],
+        f"{REFUSAL}. [reason:astrology] Mercury is in retrograde.": [],
+        f"{REFUSAL}. Nothing in the passages covers that.": [],
+    }
+    for reply, reason in cases.items():
+        out = answer("q", _retrieved(S1, P1), FakeBedrock([text_reply(reply)]), MODEL)
+        assert out["refused"] is True, reply
+        assert [s["sentence"] for s in out["answer"]] == [f"{REFUSAL}.", *reason], reply
+        assert all(s["citations"] == [] for s in out["answer"]), reply
+    assert REASON_SENTENCES["medical"] != REASON_SENTENCES["scope"]
+    for tag in ("[reason:medical]", "[reason:scope]", "[reason:unsupported]"):
+        assert tag in SYSTEM_PROMPT
 
 
 def test_usage_sums_planner_embed_and_both_answer_calls():
