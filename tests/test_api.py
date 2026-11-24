@@ -108,6 +108,25 @@ def test_a_base64_body_is_decoded():
     assert handle(_event({"question": QUESTION}, b64=True), deps)["statusCode"] == 200
 
 
+def test_bad_base64_and_a_non_utf8_body_are_400_and_call_nothing():
+    not_utf8 = base64.b64encode(b'{"question": "\xff\xfe squat?"}').decode()
+    events = [
+        {"body": "not base64!!", "isBase64Encoded": True},
+        {"body": "abc", "isBase64Encoded": True},  # bad padding
+        {"body": "é" * 8, "isBase64Encoded": True},  # non-ASCII is never base64
+        {"body": not_utf8, "isBase64Encoded": True},
+        {"body": '{"question": "\ud800"}', "isBase64Encoded": False},  # a lone surrogate
+    ]
+    for event in events:
+        event["requestContext"] = {"requestId": "req-123", "http": {"method": "POST"}}
+        deps = _deps(FakeLambda(_retrieved()))
+        resp = handle(event, deps)
+        assert resp["statusCode"] == 400, event["body"]
+        assert json.loads(resp["body"]) == {"error": "body must be UTF-8 JSON"}, event["body"]
+        assert deps.lambda_client.calls == [] and deps.s3.puts == [], event["body"]
+        assert deps.bedrock.converse_calls == [], event["body"]
+
+
 def test_an_internal_error_is_500_with_no_stack_and_no_usage_object():
     deps = _deps(FakeLambda(error="Unhandled"))
     resp = handle(_event({"question": QUESTION}), deps)
