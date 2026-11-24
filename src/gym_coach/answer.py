@@ -8,13 +8,16 @@ second answer still has one, the answer flips to a refusal carrying the nearest 
 The sentence unit: a line splits at ``;``, at `` — `` / `` – `` / `` - `` between clauses, and after
 ``. ! ?`` (with any closing quote, bracket or ``*`` and any trailing ``[id]`` groups) followed by
 whitespace, whatever the next character's case or script — except after the abbreviations
-``e.g. i.e. vs. etc. approx. cf. al. no. fig.`` (any case). A decimal point between digits is never
-followed by whitespace, so ``62.5 kg`` is one unit. Text inside ``[...]`` never splits. The splitter
+``e.g. i.e. vs. etc. approx. cf. al. no. fig.`` (any case). A terminal right after an ``[id]``
+splits with no whitespace after it (``growth [id].creatine …`` is two units). A decimal point
+between digits is never followed by whitespace, so ``62.5 kg`` is one unit. Text inside ``[...]``
+never splits. Whitespace runs are collapsed first, so splitting is linear in the reply. The splitter
 does NOT fail closed: an under-split lets an uncited clause ride on a cited one, so it errs towards
 over-splitting, which only ever costs an answer (an uncited fragment regenerates, then refuses).
 
 A reply in which the refusal sentence appears anywhere (compared after normalising typographic
-quotes, case and runs of whitespace) is the model refusing; the refusal is SIGNALLED by a
+quotes, case and runs of whitespace, and dropping zero-width characters and soft hyphens) is the
+model refusing; the refusal is SIGNALLED by a
 ``[reason:medical|scope|unsupported]`` tag, never narrated, so the result is the refusal sentence
 plus the tag's FIXED sentence from ``prompts.REASON_SENTENCES`` and no other word of the model's
 text. Empty passages refuse with retrieve's ``nearest`` and no model call.
@@ -44,14 +47,19 @@ _MASKED = "x"  # every [...] group is masked to [xxx] before splitting, so ids n
 _ABBREVIATIONS = ("e.g", "i.e", "vs", "etc", "approx", "cf", "al", "no", "fig")
 _NOT_ABBREVIATION = "".join(rf"(?<!\b(?i:{re.escape(a)}))" for a in _ABBREVIATIONS)
 # Boundaries (see the module docstring): a terminal . ! ? with its closing marks and trailing
-# [id] groups, then whitespace (the groups stay on the left); a ; or a spaced dash (consumed); and,
-# as in ticket 5, whitespace after a ] before a capital, a digit, a quote or a bracket.
+# [id] groups, then whitespace (the groups stay on the left); a terminal right after a ] with no
+# whitespace (kept on the left); a ; or a spaced dash (consumed); and, as in ticket 5, whitespace
+# after a ] before a capital, a digit, a quote or a bracket. Linear time: lines reach this with
+# every whitespace run collapsed to one space, and no alternative starts with unanchored whitespace.
 _BOUNDARY_RE = re.compile(
     rf"(?:[!?]|{_NOT_ABBREVIATION}\.)[\"'”’)*]*(?P<cites>(?:\s*\[{_MASKED}+\])*)\s+"
-    r"|(?P<sep>\s*;\s*|\s+[—–-]\s+)"
+    rf"|(?<=\])(?P<tight>[.!?]+[\"'”’)*]*(?:\[{_MASKED}+\])*)(?=\S)"
+    r"|(?P<sep>(?:(?<!\s)\s+)?;\s*|(?<!\s)\s+[—–-]\s+)"
     r"|(?<=\])\s+(?=[A-Z0-9\"“'(*])"
 )
-_QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "“": '"', "”": '"'})
+_INVISIBLE = "\u200b\u200c\u200d\u2060\ufeff\u00ad"  # zero-width characters and the soft hyphen
+_QUOTES = str.maketrans({"’": "'", "‘": "'", "ʼ": "'", "“": '"', "”": '"',
+                         **dict.fromkeys(_INVISIBLE)})
 _NO_TEXT = "(citations with no sentence)"
 _TOKEN_SPLIT_RE = re.compile(r"\s*[,;]\s*|\s+")
 _REASON_RE = re.compile(r"\[\s*reason\s*:\s*([A-Za-z_-]+)\s*\]", re.IGNORECASE)
@@ -75,6 +83,8 @@ def _split_line(line: str) -> list[str]:
             end = m.start()
         elif m.group("cites") is not None:
             end = m.end("cites")
+        elif m.group("tight") is not None:
+            end = m.end()
         else:
             end = m.start()
         parts.append(line[start:end])
@@ -86,14 +96,15 @@ def _split_line(line: str) -> list[str]:
 def split_sentences(text: str) -> list[str]:
     out: list[str] = []
     for line in text.splitlines():
-        line = _BULLET_RE.sub("", line).strip()
+        line = " ".join(_BULLET_RE.sub("", line).split())  # one space per run: linear splitting
         if line:
             out.extend(_split_line(line))
     return out
 
 
 def _has_text(sentence: str) -> bool:
-    return re.search(r"\w", sentence) is not None
+    """At least one letter or digit (``_`` alone is not text)."""
+    return re.search(r"[^\W_]", sentence) is not None
 
 
 def parse_answer(text: str, known: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:

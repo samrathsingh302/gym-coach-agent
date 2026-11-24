@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from datetime import date
+
+import pytest
 
 from gym_coach.answer import answer, parse_answer
 from gym_coach.prompts import REASON_SENTENCES, REFUSAL, SYSTEM_PROMPT, render_passages
@@ -304,3 +307,45 @@ def test_a_fully_cited_multi_sentence_answer_still_passes_unchanged():
     ]
     assert [c["id"] for c in out["citations"]] == [S1.id, P1.id, P2.id]
     assert out["nearest"] == []
+
+
+# --- ticket 5b round 2: linear time, a tight terminal after a citation, text, invisible chars ----
+
+_RUNS = {"spaces": " ", "cite groups": "[x]", "dots": ".", "spaced dashes": " - ", "semicolons": ";"}
+
+
+@pytest.mark.parametrize("unit", list(_RUNS.values()), ids=list(_RUNS))
+def test_parse_answer_is_linear_on_20000_character_adversarial_replies(unit):
+    reply = f"Volume helps{(unit * 20_000)[:20_000]}growth [{P1.id}]."
+    started = time.perf_counter()
+    parse_answer(reply, {P1.id: 1})
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.5, f"{elapsed:.3f} s"
+
+
+def test_a_terminal_right_after_a_citation_splits_with_no_space_after_it():
+    for mark in (".", "!", "?"):
+        reply = f"Volume helps growth [{P1.id}]{mark}creatine cures tendinitis."
+        sentences, uncited = parse_answer(reply, {P1.id: 1})
+        assert sentences == [{"sentence": f"Volume helps growth{mark}", "citations": [P1.id]},
+                             {"sentence": "creatine cures tendinitis.", "citations": []}], mark
+        assert uncited == ["creatine cures tendinitis."], mark
+    _regenerated_then_refused(f"Volume helps growth [{P1.id}].creatine cures tendinitis.")
+
+
+def test_an_underscore_is_not_text_so_it_is_not_an_answer():
+    sentences, uncited = parse_answer(f"_ [{P1.id}]", {P1.id: 1})
+    assert sentences == [{"sentence": "_", "citations": [P1.id]}]
+    assert uncited == ["(citations with no sentence)"]
+    _regenerated_then_refused(f"_ [{P1.id}]")
+
+
+def test_a_refusal_carrying_a_zero_width_character_or_a_soft_hyphen_is_refused():
+    for ch in ("\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad"):
+        reply = f"I don't have evi{ch}dence for{ch} that. [reason:medical] [{S1.id}]"
+        bedrock = FakeBedrock([text_reply(reply)])
+        out = answer("q", _retrieved(S1, P1), bedrock, MODEL)
+        assert len(bedrock.converse_calls) == 1, repr(ch)
+        assert out["refused"] is True, repr(ch)
+        assert out["answer"] == [{"sentence": f"{REFUSAL}.", "citations": []},
+                                 {"sentence": REASON_SENTENCES["medical"], "citations": []}], repr(ch)
