@@ -9,6 +9,13 @@ priced there (a chat model as a top-level key, the embedding model as ``embed.mo
 rerank model as ``rerank.model_id``); an unpriced id stops the run rather than costing it at zero.
 The planner's tokens are priced at the answer model's rates (it is the same model). Refusals are
 answers too, so they stay in the average.
+
+The rerank entry (ticket 9a) carries an optional ``kind``: ``bedrock`` (the default) prices
+``rerank_calls`` per query at ``rerank.model_id``, and refuses a run whose usage made rerank calls
+without reporting that model id (the usage reranked with some other model); ``listwise`` (the
+answer model ranks the passages in one Converse call) names that chat model as ``model_id`` and
+prices ``rerank_calls`` at 0 — the call's tokens are already in the plan rows at the answer model's
+rates (retrieve adds them there) — and the report says so.
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ DEFAULT_PRICES = Path(__file__).resolve().parent / "prices.json"
 RESERVED = ("embed", "rerank", "source_url", "read_on", "usd_to_gbp", "rate_source", "notes")
 USAGE_KEYS = ("input_tokens", "output_tokens", "plan_input_tokens", "plan_output_tokens",
               "embed_tokens", "rerank_calls")
+RERANK_KINDS = ("bedrock", "listwise")
 
 
 class PriceError(ValueError):
@@ -55,8 +63,9 @@ def _number(value: Any, where: str) -> float:
 
 def validate_prices(prices: dict[str, Any]) -> dict[str, Any]:
     """The ``eval/prices.json`` schema: ``{<model_id>: {input_per_1k, output_per_1k}, embed:
-    {model_id, per_1k_tokens}, rerank: {model_id, per_1k_queries}, source_url, read_on,
-    usd_to_gbp, rate_source}``; raises ``PriceError`` naming the first fault."""
+    {model_id, per_1k_tokens}, rerank: {model_id, per_1k_queries, kind?}, source_url, read_on,
+    usd_to_gbp, rate_source}`` (``per_1k_queries`` optional for a ``listwise`` rerank, whose
+    ``model_id`` must be a priced chat model); raises ``PriceError`` naming the first fault."""
     if not isinstance(prices, dict):
         raise PriceError("prices: the file must hold one JSON object")
     for key in ("embed", "rerank", "source_url", "read_on", "usd_to_gbp", "rate_source"):
@@ -74,11 +83,17 @@ def validate_prices(prices: dict[str, Any]) -> dict[str, Any]:
         raise PriceError("prices: usd_to_gbp must be above zero")
     if not str(prices["rate_source"]).strip():
         raise PriceError("prices: rate_source must name the public rate used")
-    for stage, field in (("embed", "per_1k_tokens"), ("rerank", "per_1k_queries")):
+    for stage in ("embed", "rerank"):
         entry = prices[stage]
         if not isinstance(entry, dict) or not entry.get("model_id"):
             raise PriceError(f"prices: {stage}.model_id is required")
-        _number(entry.get(field), f"{stage}.{field}")
+    _number(prices["embed"].get("per_1k_tokens"), "embed.per_1k_tokens")
+    kind = rerank_kind(prices)
+    if kind not in RERANK_KINDS:
+        raise PriceError(f"prices: rerank.kind must be one of {', '.join(RERANK_KINDS)}, "
+                         f"got {kind!r}")
+    if kind == "bedrock" or "per_1k_queries" in prices["rerank"]:
+        _number(prices["rerank"].get("per_1k_queries"), "rerank.per_1k_queries")
     chat = [k for k in prices if k not in RESERVED]
     if not chat:
         raise PriceError("prices: no chat model priced (a top-level <model_id> key)")
@@ -88,7 +103,15 @@ def validate_prices(prices: dict[str, Any]) -> dict[str, Any]:
             raise PriceError(f"prices: {model} must be an object")
         for field in ("input_per_1k", "output_per_1k"):
             _number(entry.get(field), f"{model}.{field}")
+    if kind == "listwise" and prices["rerank"]["model_id"] not in chat:
+        raise PriceError("prices: rerank.model_id must be a priced chat model for the listwise "
+                         f"route, got {prices['rerank']['model_id']!r}")
     return prices
+
+
+def rerank_kind(prices: dict[str, Any]) -> Any:
+    """The rerank entry's route; ``bedrock`` when the entry names none."""
+    return prices["rerank"].get("kind", "bedrock")
 
 
 def load_prices(path: Path) -> dict[str, Any]:
@@ -122,6 +145,12 @@ def price(totals: dict[str, Any], prices: dict[str, Any], n: int) -> dict[str, A
                          f"usage; found {chat or 'none'}")
     if totals["embed_tokens"] and embed["model_id"] not in totals["model_ids"]:
         raise PriceError(f"embed tokens were used but {embed['model_id']} is not in the usage")
+    listwise = rerank_kind(prices) == "listwise"
+    if totals["rerank_calls"] and rerank["model_id"] not in totals["model_ids"]:
+        raise PriceError(
+            f"rerank calls were made but the priced rerank model {rerank['model_id']} "
+            f"({rerank_kind(prices)}) is not in the usage (model ids: "
+            f"{', '.join(totals['model_ids']) or 'none'}): price the rerank model actually used")
     model = chat[0] if chat else None
     rate_in = prices[model]["input_per_1k"] if model else 0.0
     rate_out = prices[model]["output_per_1k"] if model else 0.0
@@ -132,8 +161,12 @@ def price(totals: dict[str, Any], prices: dict[str, Any], n: int) -> dict[str, A
         ("plan output", model, totals["plan_output_tokens"], "tokens", rate_out),
         ("embed", embed["model_id"], totals["embed_tokens"], "tokens", embed["per_1k_tokens"]),
         ("rerank", rerank["model_id"], totals["rerank_calls"], "queries",
-         rerank["per_1k_queries"]),
+         0.0 if listwise else rerank["per_1k_queries"]),
     ]
+    notes = [
+        f"rerank is listwise on {rerank['model_id']}: its tokens are in the plan input/output "
+        "rows at that model's rates, so its calls are priced at 0 per query"
+    ] if listwise else []
     rows = [
         {"stage": s, "model": m, "units": u, "unit": unit, "usd": u / 1000 * rate}
         for s, m, u, unit, rate in stages
@@ -146,6 +179,7 @@ def price(totals: dict[str, Any], prices: dict[str, Any], n: int) -> dict[str, A
         "per_1000_usd": per_1000_usd,
         "per_1000_gbp": per_1000_usd * prices["usd_to_gbp"],
         "tokens": sum(totals[k] for k in USAGE_KEYS[:5]),
+        "notes": notes,
     }
 
 
@@ -174,6 +208,7 @@ def report(name: str, n: int, r: dict[str, Any], prices: dict[str, Any], cmd: st
     for row in r["rows"]:
         lines.append(f"| {row['stage']} | {row['model'] or '-'} | {row['units']} {row['unit']} | "
                      f"{row['usd']:.6f} | {row['usd'] / n * 1000:.4f} |")
+    lines += [f"note: {note}" for note in r.get("notes", [])]
     return lines
 
 
