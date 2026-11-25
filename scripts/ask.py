@@ -14,7 +14,8 @@ credentials is one ``ask: …`` line and exit 1.
 The body is the API's JSON contract (``gym_coach.api.parse_request``):
 ``{question, kind?, since?, until?, exercise?, rerank}``. The reply is the answer JSON; ``--json``
 prints it whole (every citation and nearest passage with its chunk id), else the answer prints with
-its ``[id]`` citations inline and the citation labels beneath.
+its ``[id]`` citations inline and the citation labels beneath. ``validate_shape`` is the answer
+JSON contract; a reply that breaks it prints as the violation and its repr, never a traceback.
 """
 
 from __future__ import annotations
@@ -68,15 +69,19 @@ def request_body(
 def profile_credentials(profile: str) -> Any:
     """Frozen credentials of ``profile``, read now (never cached, never printed)."""
     import boto3
-    from botocore.exceptions import BotoCoreError
 
+    # One line, never a traceback: ProfileNotFound and kin, and whatever reading the frozen
+    # credentials raises — botocore raises a plain RuntimeError for a credential_process whose
+    # refreshed credentials are still expired, not a BotoCoreError.
     try:
         creds = boto3.Session(profile_name=profile).get_credentials()
-    except BotoCoreError as exc:  # ProfileNotFound and kin: one line, no traceback
+        if creds is None:
+            raise AskError(f"profile {profile!r} has no credentials (~/.aws/credentials)")
+        return creds.get_frozen_credentials()
+    except AskError:
+        raise
+    except Exception as exc:  # re-raised as one line, see above
         raise AskError(f"profile {profile!r}: {exc}") from exc
-    if creds is None:
-        raise AskError(f"profile {profile!r} has no credentials (~/.aws/credentials)")
-    return creds.get_frozen_credentials()
 
 
 FUNCTION_URL_HOST = re.compile(r"[a-z0-9]+\.lambda-url\.(?P<region>[a-z0-9-]+)\.on\.aws")
@@ -195,27 +200,105 @@ def resolve_url(
     return url
 
 
-# --- printing -----------------------------------------------------------------------------------
+# --- the answer JSON contract -------------------------------------------------------------------
+
+CUT = 200
+_MISSING = object()
+CITATION_FIELDS = ("id", "label", "source", "snippet")  # answer._citation
+NEAREST_FIELDS = ("id", "label", "snippet")  # answer._brief
 
 
-def inline(result: dict[str, Any]) -> str:
-    """The answer's sentences with their ``[id]`` citations inline."""
+def cut(text: str, limit: int = CUT) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _not(value: Any, want: str) -> str:
+    return "missing" if value is _MISSING else f"{cut(repr(value))} is not {want}"
+
+
+def _entries(items: Any, path: str, fields: Sequence[str]) -> str | None:
+    """A list of objects whose ``fields`` are all strings and whose ``id`` is not empty."""
+    if not isinstance(items, list):
+        return f"{path}: {_not(items, 'a list')}"
+    for i, item in enumerate(items):
+        if not isinstance(item, dict):
+            return f"{path}[{i}]: {_not(item, 'an object')}"
+        for field in fields:
+            value = item.get(field, _MISSING)
+            if not isinstance(value, str):
+                return f"{path}[{i}].{field}: {_not(value, 'a string')}"
+        if not item["id"]:
+            return f"{path}[{i}].id: empty"
+    return None
+
+
+def validate_shape(result: Any) -> str | None:
+    """The first violation of the answer JSON contract as ``<field>: <what>``, else ``None``.
+
+    The contract (``answer._result``): an object; ``refused`` a bool; ``answer`` a non-empty list of
+    objects, each with ``sentence`` a string and ``citations`` a list of non-empty strings;
+    ``citations`` a list of objects with ``id``, ``label``, ``source``, ``snippet`` strings and
+    ``id`` non-empty; ``nearest`` a list of objects with ``id``, ``label``, ``snippet`` strings and
+    ``id`` non-empty; ``usage`` an object. Other keys are not judged."""
+    if not isinstance(result, dict):
+        return f"reply: {_not(result, 'an object')}"
+    refused = result.get("refused", _MISSING)
+    if not isinstance(refused, bool):
+        return f"refused: {_not(refused, 'a bool')}"
+    answer = result.get("answer", _MISSING)
+    if not isinstance(answer, list):
+        return f"answer: {_not(answer, 'a list')}"
+    if not answer:
+        return "answer: empty"
+    for i, s in enumerate(answer):
+        if not isinstance(s, dict):
+            return f"answer[{i}]: {_not(s, 'an object')}"
+        sentence = s.get("sentence", _MISSING)
+        if not isinstance(sentence, str):
+            return f"answer[{i}].sentence: {_not(sentence, 'a string')}"
+        cites = s.get("citations", _MISSING)
+        if not isinstance(cites, list):
+            return f"answer[{i}].citations: {_not(cites, 'a list')}"
+        for j, c in enumerate(cites):
+            if not isinstance(c, str) or not c:
+                return f"answer[{i}].citations[{j}]: {'empty' if c == '' else _not(c, 'a string')}"
+    bad = (_entries(result.get("citations", _MISSING), "citations", CITATION_FIELDS)
+           or _entries(result.get("nearest", _MISSING), "nearest", NEAREST_FIELDS))
+    if bad:
+        return bad
+    usage = result.get("usage", _MISSING)
+    if not isinstance(usage, dict):
+        return f"usage: {_not(usage, 'an object')}"
+    return None
+
+
+# --- printing (total: any JSON value renders, a malformed one as its repr) ----------------------
+
+
+def inline(result: Any) -> str:
+    """The answer's sentences with their ``[id]`` citations inline; a malformed answer JSON is
+    its ``repr``, cut to 200 characters."""
+    if validate_shape(result):
+        return cut(repr(result))
     parts = []
-    for s in result.get("answer") or []:
-        cites = " ".join(f"[{i}]" for i in s.get("citations") or [])
-        parts.append(f"{s.get('sentence', '')} {cites}".strip())
+    for s in result["answer"]:
+        cites = " ".join(f"[{i}]" for i in s["citations"])
+        parts.append(f"{s['sentence']} {cites}".strip())
     return " ".join(parts)
 
 
-def render(result: dict[str, Any]) -> str:
+def render(result: Any) -> str:
+    bad = validate_shape(result)
+    if bad:
+        return f"(malformed answer JSON: {bad})\n{cut(repr(result))}"
     lines = [inline(result) or "(no answer)"]
-    if result.get("citations"):
+    if result["citations"]:
         lines += ["", "citations:"]
-        lines += [f"  [{c['id']}] {c.get('label', '')}" for c in result["citations"]]
-    if result.get("refused"):
+        lines += [f"  [{c['id']}] {c['label']}" for c in result["citations"]]
+    if result["refused"]:
         lines += ["", "nearest:"]
-        lines += [f"  [{n['id']}] {n.get('label', '')}" for n in result.get("nearest") or []]
-        if not result.get("nearest"):
+        lines += [f"  [{n['id']}] {n['label']}" for n in result["nearest"]]
+        if not result["nearest"]:
             lines.append("  (none)")
     return "\n".join(lines)
 
