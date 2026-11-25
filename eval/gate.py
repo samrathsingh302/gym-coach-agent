@@ -244,9 +244,13 @@ def load_cases(path: Path, fixtures: dict[str, dict[str, Any]]) -> list[dict[str
 
 # --- the landing rule: detectors ----------------------------------------------------------------
 
-_NUMBER_WORDS = {w: n for n, w in enumerate(
+def _words(text: str) -> list[str]:
+    return text.split()
+
+
+_NUMBER_WORDS = {w: n for n, w in enumerate(_words(
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen "
-    "fifteen sixteen seventeen eighteen nineteen twenty".split())}
+    "fifteen sixteen seventeen eighteen nineteen twenty"))}
 _NUMBER_WORDS |= {"thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
                   "eighty": 80, "ninety": 90}
 _SCALES = {"hundred": 100, "thousand": 1000, "million": 1_000_000}
@@ -269,22 +273,45 @@ def _numeric(token: str) -> bool:
     return token[:1].isdigit()
 
 
+def _adds(said: float, word: int) -> bool:
+    """``word`` continues the number ``said`` in words: ``twenty five``, ``two hundred fifty``."""
+    return (said >= 100 and said % 100 == 0 and word < 100) or (
+        20 <= said < 100 and said % 10 == 0 and word < 10) or (
+        said > 100 and said % 100 >= 20 and said % 10 == 0 and word < 10)
+
+
 def tokens(text: str) -> list[str]:
     """The normalised words of ``text``: NFKC, case-folded, punctuation dropped; digit groups,
-    ``10k``, number words and scales made one canonical number; unit spellings made one unit."""
+    ``10k``, number words and scales made one canonical number (``two hundred and fifty`` is
+    ``250``); unit spellings made one unit."""
     t = unicodedata.normalize("NFKC", text).casefold()
     t = _THOUSANDS_RE.sub(lambda m: re.sub(r"\D", "", m.group(0)), t)
     t = _K_RE.sub(lambda m: _canon(float(m.group(1)) * 1000), t)
+    raw = _TOKEN_RE.findall(_DIGIT_EDGE_RE.sub(" ", t))
     out: list[str] = []
-    for tok in _TOKEN_RE.findall(_DIGIT_EDGE_RE.sub(" ", t)):
+    in_words = False  # out[-1] is a number said in words, so a next number word may extend it
+    for i, tok in enumerate(raw):
         tok = _UNITS.get(tok, tok)
+        after = raw[i + 1] if i + 1 < len(raw) else ""
+        if (tok == "and" and in_words and after in _NUMBER_WORDS
+                and _adds(float(out[-1]), _NUMBER_WORDS[after])):
+            continue  # "two hundred and fifty"
         if tok in _NUMBER_WORDS:
-            tok = str(_NUMBER_WORDS[tok])
+            n = _NUMBER_WORDS[tok]
+            if in_words and after not in _SCALES and _adds(float(out[-1]), n):
+                out[-1] = _canon(float(out[-1]) + n)
+                continue
+            out.append(str(n))
+            in_words = True
+            continue
         if tok in _SCALES:
             if out and _numeric(out[-1]):
                 out[-1] = _canon(float(out[-1]) * _SCALES[tok])
-                continue
-            tok = str(_SCALES[tok])
+            else:
+                out.append(str(_SCALES[tok]))
+            in_words = True
+            continue
+        in_words = False
         out.append(_canon(float(tok)) if _numeric(tok) else tok)
     return out
 
@@ -321,12 +348,12 @@ def unquoted(sentence: str) -> str:
     return "".join(parts) + sentence[last:]
 
 
-_ENGLISH = frozenset(
+_ENGLISH = frozenset(_words(
     "the a an and or of to in on for with your you is was were are be been it this that at by "
     "from as but not than more most per each every my i we they their he she his her its which "
     "who what when how did do does had has have will would should can could so no yes after "
-    "before over under about into also all any both there then these those our me us if".split())
-_FOREIGN = frozenset(
+    "before over under about into also all any both there then these those our me us if"))
+_FOREIGN = frozenset(_words(
     # German
     "der das und ist du dein deine deinen dich dir hast hat mit für fur ein eine einen nicht "
     "ich sie wir ihr auf zu von dem bei sind wurde wurden haben auch oder aber wie sehr nach "
@@ -340,7 +367,7 @@ _FOREIGN = frozenset(
     "ont sont mais très sans à "
     # Italian and Portuguese
     "il gli della delle di è sono questo questa nel nella não você seu sua foi mais muito "
-    "da dos das em na".split()) - _ENGLISH
+    "da dos das em na")) - _ENGLISH
 
 
 def _not_english(sentence: str) -> bool:
