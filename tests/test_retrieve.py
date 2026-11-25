@@ -350,7 +350,201 @@ def test_rerank_is_recorded_as_requested_but_not_applied_and_usage_sums_both_sta
     deps = make_deps(twelve_week_sessions(), hits=PAPER_HITS,
                      replies=[tool_reply({"kind": "coaching", "query": "volume"})])
     out = retrieve({"question": "How much volume should I do?", "rerank": True}, deps)
-    assert out["rerank"] == {"requested": True, "applied": False, "model": None, "error": None}
+    # Ticket 9a changed what this pinned: the record gains applicable/kind/tokens, and an
+    # unconfigured reranker (no GC_RERANK_KIND) is "not configured", not error None.
+    assert out["rerank"] == {"requested": True, "applicable": True, "applied": False,
+                             "kind": None, "model": None, "error": "not configured",
+                             "input_tokens": 0, "output_tokens": 0}
     assert out["usage"] == {"embed_tokens": 7, "plan_input_tokens": 120,
                             "plan_output_tokens": 30, "model_ids": [PLANNER, EMBED]}
     json.dumps(out)  # the Lambda payload must serialise
+
+
+# --- the reranker in retrieve (ticket 9a) -----------------------------------------------------
+
+RERANK_MODEL = "test.rerank-model:0"
+RERANK_REGION = "eu-central-1"
+
+
+class FakeRerankClient:
+    """``bedrock-agent-runtime`` ``rerank``: returns ``order`` (indices into the sources sent) with
+    falling scores, or raises ``fail``."""
+
+    def __init__(self, order=None, fail: Exception | None = None) -> None:
+        self.order, self.fail = order, fail
+        self.calls: list[dict] = []
+
+    def rerank(self, **kwargs) -> dict:
+        self.calls.append(kwargs)
+        if self.fail:
+            raise self.fail
+        order = self.order if self.order is not None else range(len(kwargs["sources"]))
+        return {"results": [{"index": i, "relevanceScore": 1.0 - n / 100}
+                            for n, i in enumerate(order)]}
+
+
+def rerank_deps(client=None, kind="bedrock", **kw) -> Deps:
+    deps = make_deps(**kw)
+    made: list[tuple[str, str | None]] = []
+
+    def factory(service, region):
+        made.append((service, region))
+        if client is None:
+            raise AssertionError("no rerank client may be built here")
+        return client
+
+    deps.rerank_kind, deps.rerank_model, deps.rerank_region = kind, RERANK_MODEL, RERANK_REGION
+    deps.rerank_client = factory
+    deps.made = made
+    return deps
+
+
+def ids(out) -> list[str]:
+    return [p["id"] for p in out["passages"]]
+
+
+DENSE5 = [paper(i).id for i in range(5)]  # PAPER_HITS over the threshold, dense order
+
+
+def test_rerank_on_evidence_applies_the_reranker_order():
+    client = FakeRerankClient(order=[3, 0, 4, 1, 2])
+    deps = rerank_deps(client, hits=PAPER_HITS)
+    out = retrieve({"question": "Does volume matter?", "kind": "evidence", "rerank": True}, deps)
+    assert ids(out) == [paper(i).id for i in (3, 0, 4, 1, 2)]
+    assert out["rerank"] == {"requested": True, "applicable": True, "applied": True,
+                             "kind": "bedrock", "model": RERANK_MODEL, "error": None,
+                             "input_tokens": 0, "output_tokens": 0}
+    assert deps.made == [("bedrock-agent-runtime", RERANK_REGION)]
+    (call,) = client.calls
+    assert call["queries"] == [{"type": "TEXT", "textQuery": {"text": "Does volume matter?"}}]
+    assert len(call["sources"]) == 5
+    assert out["usage"]["model_ids"] == [EMBED, RERANK_MODEL]  # an applied call is billed
+    assert out["usage"]["plan_input_tokens"] == 0
+    json.dumps(out)
+    # The same question with rerank off: the dense order, no reranker built.
+    deps = rerank_deps(client, hits=PAPER_HITS)
+    out = retrieve({"question": "Does volume matter?", "kind": "evidence"}, deps)
+    assert ids(out) == DENSE5 and deps.made == []
+    assert out["rerank"]["requested"] is False and out["rerank"]["applicable"] is True
+    assert out["rerank"]["applied"] is False and out["rerank"]["error"] is None
+
+
+def test_rerank_respects_top_n_then_keeps_the_rest_in_dense_order():
+    hits = [(paper(i), 0.9 - i / 100) for i in range(8)]
+    client = FakeRerankClient(order=[7, 6, 5, 4, 3, 2, 1, 0])  # more than asked for
+    deps = rerank_deps(client, hits=hits)
+    out = retrieve({"question": "q", "kind": "evidence", "rerank": True}, deps)
+    assert client.calls[0]["rerankingConfiguration"]["bedrockRerankingConfiguration"][
+        "numberOfResults"] == 5
+    assert ids(out) == [paper(i).id for i in (7, 6, 5, 4, 3, 0, 1, 2)]
+
+
+def test_a_rerank_failure_keeps_the_dense_order_with_the_error():
+    from botocore.exceptions import ClientError
+
+    boom = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Rerank")
+    deps = rerank_deps(FakeRerankClient(fail=boom), hits=PAPER_HITS)
+    out = retrieve({"question": "q", "kind": "evidence", "rerank": True}, deps)
+    assert ids(out) == DENSE5
+    assert out["rerank"]["applied"] is False and out["rerank"]["applicable"] is True
+    assert "AccessDeniedException" in out["rerank"]["error"]
+    assert out["usage"]["model_ids"] == [EMBED]  # nothing applied, nothing billed as rerank
+
+
+def test_history_is_never_reranked_and_is_not_applicable():
+    deps = rerank_deps(None, sessions=twelve_week_sessions(), hits=PAPER_HITS)
+    out = retrieve({"question": "q", "kind": "history", "exercise": "incline", "rerank": True},
+                   deps)
+    assert out["passages"] and deps.made == []
+    assert out["rerank"] == {"requested": True, "applicable": False, "applied": False,
+                             "kind": None, "model": None, "error": None,
+                             "input_tokens": 0, "output_tokens": 0}
+    # The dense-over-a-year history path is not reranked either.
+    deps = rerank_deps(None, hits=[(session(1, TODAY - timedelta(days=3), ["squat"]), 0.8)])
+    out = retrieve({"question": "q", "kind": "history", "rerank": True}, deps)
+    assert out["passages"] and out["rerank"]["applicable"] is False and deps.made == []
+
+
+def test_no_paper_candidates_is_not_applicable_and_makes_no_call():
+    deps = rerank_deps(None, hits=BELOW)  # nothing over the threshold
+    out = retrieve({"question": "q", "kind": "evidence", "rerank": True}, deps)
+    assert out["passages"] == [] and out["rerank"]["applicable"] is False
+    assert out["rerank"]["applied"] is False and out["rerank"]["error"] is None
+    deps = rerank_deps(None, sessions=twelve_week_sessions(), hits=BELOW)
+    out = retrieve({"question": "q", "kind": "coaching", "exercise": "incline", "rerank": True},
+                   deps)
+    assert out["passages"] and out["rerank"]["applicable"] is False and deps.made == []
+
+
+def test_coaching_reranks_the_paper_list_only_and_keeps_two_papers_in_five():
+    client = FakeRerankClient(order=[4, 3, 2, 1, 0])
+    deps = rerank_deps(client, sessions=twelve_week_sessions(), hits=PAPER_HITS)
+    out = retrieve({"question": "q", "kind": "coaching", "exercise": "incline", "rerank": True},
+                   deps)
+    plain = retrieve({"question": "q", "kind": "coaching", "exercise": "incline"},
+                     rerank_deps(client, sessions=twelve_week_sessions(), hits=PAPER_HITS))
+    sent = [s["inlineDocumentSource"]["textDocument"]["text"] for s in client.calls[0]["sources"]]
+    assert sent == [paper(i).text for i in range(5)]  # only the paper candidates were sent
+    sessions_on = [p["id"] for p in out["passages"] if p["source"] == "hevy"]
+    sessions_off = [p["id"] for p in plain["passages"] if p["source"] == "hevy"]
+    assert sessions_on == sessions_off  # sessions stay deterministic
+    assert [p["source"] for p in out["passages"][:5]] == ["hevy", "hevy", "hevy", "paper", "paper"]
+    papers_on = [p["id"] for p in out["passages"] if p["source"] == "paper"]
+    assert papers_on == [paper(i).id for i in (4, 3, 2, 1, 0)]
+    assert out["rerank"]["applied"] is True and out["rerank"]["applicable"] is True
+
+
+def test_an_unset_kind_is_not_configured_and_makes_no_call():
+    deps = rerank_deps(None, kind=None, hits=PAPER_HITS)
+    out = retrieve({"question": "q", "kind": "evidence", "rerank": True}, deps)
+    assert ids(out) == DENSE5 and deps.made == []
+    assert out["rerank"]["applied"] is False and out["rerank"]["error"] == "not configured"
+    assert deps.bedrock.converse_calls == []
+
+
+def test_listwise_rerank_bills_its_tokens_as_plan_tokens_of_the_answer_model():
+    reply = {
+        "output": {"message": {"role": "assistant", "content": [{"toolUse": {
+            "toolUseId": "r1", "name": "rank_passages",
+            "input": {"ids": [paper(2).id, "doi:invented#9", paper(2).id, paper(0).id]}}}]}},
+        "stopReason": "tool_use",
+        "usage": {"inputTokens": 1500, "outputTokens": 40, "totalTokens": 1540},
+    }
+    deps = rerank_deps(None, kind="listwise", hits=PAPER_HITS, replies=[reply])
+    deps.rerank_model = None  # the listwise route defaults to the answer model
+    out = retrieve({"question": "q", "kind": "evidence", "rerank": True}, deps)
+    assert ids(out) == [paper(i).id for i in (2, 0, 1, 3, 4)]
+    assert deps.made == []  # the answer model's own client
+    (call,) = deps.bedrock.converse_calls
+    assert call["modelId"] == PLANNER and "toolChoice" not in call["toolConfig"]
+    assert out["rerank"] == {"requested": True, "applicable": True, "applied": True,
+                             "kind": "listwise", "model": PLANNER, "error": None,
+                             "input_tokens": 1500, "output_tokens": 40}
+    assert out["usage"] == {"embed_tokens": 7, "plan_input_tokens": 1500,
+                            "plan_output_tokens": 40, "model_ids": [EMBED, PLANNER]}
+
+
+def test_the_rerank_configuration_is_read_from_the_environment(monkeypatch):
+    from gym_coach import retrieve as retrieve_mod
+
+    for key, value in {"GC_BUCKET": "b", "GC_EMBED_MODEL": EMBED, "GC_ANSWER_MODEL": PLANNER,
+                       "GC_VECTOR_BUCKET": "vb", "GC_INDEX": "ix", "GC_MIN_SIMILARITY": "0.35",
+                       "AWS_DEFAULT_REGION": "eu-west-2", "AWS_ACCESS_KEY_ID": "testing",
+                       "AWS_SECRET_ACCESS_KEY": "testing"}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("GC_RERANK_KIND", raising=False)
+    monkeypatch.delenv("GC_RERANK_MODEL", raising=False)
+    monkeypatch.delenv("GC_RERANK_REGION", raising=False)
+    retrieve_mod._deps_from_env.cache_clear()
+    try:
+        deps = retrieve_mod._deps_from_env()
+        assert (deps.rerank_kind, deps.rerank_model, deps.rerank_region) == (None, None, None)
+        monkeypatch.setenv("GC_RERANK_KIND", "bedrock")
+        monkeypatch.setenv("GC_RERANK_MODEL", RERANK_MODEL)
+        monkeypatch.setenv("GC_RERANK_REGION", RERANK_REGION)
+        retrieve_mod._deps_from_env.cache_clear()
+        deps = retrieve_mod._deps_from_env()
+        assert (deps.rerank_kind, deps.rerank_model, deps.rerank_region) == (
+            "bedrock", RERANK_MODEL, RERANK_REGION)
+    finally:
+        retrieve_mod._deps_from_env.cache_clear()

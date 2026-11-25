@@ -407,3 +407,127 @@ def test_the_shipped_prices_file_matches_the_schema():
 def test_a_malformed_prices_file_is_refused_naming_the_fault(broken, fault):
     with pytest.raises(cost.PriceError, match=fault):
         cost.validate_prices(prices(**broken))
+
+
+# --- ticket 9a: rerank applicable / applied, a typed gold, the rerank price ---------------------
+
+
+def staged_retrieve(off: dict[str, list[str]], on: dict[str, list[str]], info: dict[str, dict]):
+    """Retrieve with its own ranking per question for rerank off and on, and the ``rerank`` record
+    the real retrieve would return for each question when rerank is on."""
+    events: list[dict] = []
+
+    def call(event: dict) -> dict:
+        events.append(event)
+        question, rerank = event["question"], event["rerank"]
+        ranked = (on if rerank else off)[question]
+        record = {"requested": rerank, "applicable": True, "applied": False, "kind": None,
+                  "model": None, "error": None}
+        if rerank:
+            record.update(info[question])
+        return {"passages": [{"id": i} for i in ranked], "rerank": record}
+
+    call.events = events
+    return call
+
+
+def test_compare_rerank_mixing_applied_and_not_applicable_prints_a_real_on_number(
+        tmp_path, capsys):
+    # "a": evidence, reranked — gold at dense rank 7 (a miss off) moved to rank 1 on.
+    # "h": a history plan, not applicable — its rerank-on result (rigged here to miss) must be
+    # scored by its OFF ranking, so it counts the same in both lines.
+    path = write_set(tmp_path, [q("a", [IDS[6]], "qa"), q("h", [IDS[0]], "qh"), q("r", [], "qr")])
+    off = {"qa": IDS, "qh": IDS}
+    on = {"qa": [IDS[6]] + IDS[:6], "qh": IDS[5:]}
+    info = {"qa": {"applied": True, "kind": "bedrock", "model": RERANK},
+            "qh": {"applicable": False, "error": None}}
+    retrieve = staged_retrieve(off, on, info)
+    argv = ["--set", str(path), "--k", "5", "--compare-rerank"]
+    assert recall.main(argv, lambda a: retrieve, lambda: DAY) == 0
+    out = capsys.readouterr().out
+    assert "recall@5 (set set-x, n=2, rerank off) = 0.50" in out
+    assert ("recall@5 (set set-x, n=2, rerank on) = 1.00 "
+            "(rerank applied on 1 of 2, not applicable on 1)") in out
+    assert "UNPROVEN" not in out
+    assert "misses (rerank on): 0 of 2" in out
+    assert [(e["question"], e["rerank"]) for e in retrieve.events] == [
+        ("qa", False), ("qh", False), ("qa", True), ("qh", True)]  # "r" (no gold) never asked
+
+
+def test_compare_rerank_an_applicable_question_not_applied_is_unproven_with_its_error(
+        tmp_path, capsys):
+    path = write_set(tmp_path, [q("a", [IDS[0]], "qa"), q("b", [IDS[1]], "qb"),
+                                q("h", [IDS[2]], "qh")])
+    ranked = {"qa": IDS, "qb": IDS, "qh": IDS}
+    info = {"qa": {"applied": True, "kind": "bedrock", "model": RERANK},
+            "qb": {"applied": False, "error": "ThrottlingException: Rate exceeded"},
+            "qh": {"applicable": False}}
+    argv = ["--set", str(path), "--k", "5", "--compare-rerank"]
+    assert recall.main(argv, lambda a: staged_retrieve(ranked, ranked, info), lambda: DAY) == 0
+    out = capsys.readouterr().out
+    assert "recall@5 (set set-x, n=3, rerank off) = 1.00" in out
+    assert "recall@5 (set set-x, n=3, rerank on) = UNPROVEN (rerank: not applied on 1 of 3)" in out
+    assert ("rerank not applied where applicable: b (ThrottlingException: Rate exceeded)"
+            in out)
+    assert "misses (rerank on)" not in out
+
+
+@pytest.mark.parametrize("gold", ["doi:10.1000/t#1", [1], ["doi:10.1000/t#1", ""], None])
+def test_a_gold_that_is_not_a_list_of_strings_is_refused_with_its_line(gold, tmp_path, capsys):
+    path = write_set(tmp_path, [q("a", [IDS[0]], "qa"),
+                                {"id": "b", "kind": "evidence", "question": "qb", "gold": gold}])
+    code = recall.main(["--set", str(path), "--k", "5"], _never, _never)
+    assert code == recall.EXIT_CONFIG
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"{path}:3: gold must be a list of chunk id strings" in captured.err  # line 1 = header
+
+
+def test_cost_refuses_rerank_calls_priced_at_a_model_the_usage_did_not_use():
+    # The usage reranked with another model: refused by that model's name, never Cohere's
+    # (or any) rate by default.
+    other = [{**USAGES[0], "model_ids": [CHAT, EMBED, "other.rerank-model:0"]}]
+    with pytest.raises(cost.PriceError, match="other.rerank-model:0"):
+        cost.price(cost.tally(other), cost.validate_prices(prices()), 1)
+    # The usage made rerank calls but reports no rerank model: refused naming the priced one.
+    unnamed = [{**USAGES[0], "model_ids": [CHAT, EMBED]}]
+    with pytest.raises(cost.PriceError, match=f"priced rerank model {RERANK} \\(bedrock\\)"):
+        cost.price(cost.tally(unnamed), cost.validate_prices(prices()), 1)
+    # An explicit bedrock kind prices the calls per query as the default does.
+    bedrock = prices(rerank={"model_id": RERANK, "per_1k_queries": 2.0, "kind": "bedrock"})
+    r = cost.price(cost.tally(USAGES), cost.validate_prices(bedrock), 2)
+    assert {row["stage"]: row["usd"] for row in r["rows"]}["rerank"] == pytest.approx(0.002)
+    assert r["notes"] == []
+
+
+def test_cost_listwise_rerank_prices_its_calls_at_zero_with_a_note(tmp_path, capsys):
+    # The listwise route's tokens already sit in the plan rows (retrieve adds them there);
+    # answer._usage still counts rerank_calls = 1, which must cost nothing.
+    listwise = prices(rerank={"model_id": CHAT, "kind": "listwise", "per_1k_queries": 2.0})
+    usages = [{**USAGES[0], "model_ids": [CHAT, EMBED]}, {**USAGES[1], "model_ids": [EMBED, CHAT]}]
+    r = cost.price(cost.tally(usages), cost.validate_prices(listwise), 2)
+    rows = {row["stage"]: row for row in r["rows"]}
+    assert rows["rerank"]["units"] == 1 and rows["rerank"]["usd"] == 0.0
+    assert rows["plan input"]["usd"] == pytest.approx(0.0006)  # at the chat model's rate
+    assert r["usd"] == pytest.approx(0.006402 - 0.002)  # the bedrock total less its rerank row
+    path = write_set(tmp_path, [q("a", [], "qa")])
+    price_file = tmp_path / "prices.json"
+    price_file.write_text(json.dumps(listwise), encoding="utf-8")
+    argv = ["--n", "1", "--set", str(path), "--prices", str(price_file), "--rerank"]
+    assert cost.main(argv, lambda a: lambda question, rerank=False: ({}, {"usage": usages[0]}),
+                     lambda: DAY) == 0
+    out = capsys.readouterr().out
+    assert f"| rerank | {CHAT} | 1 queries | 0.000000 |" in out
+    assert (f"note: rerank is listwise on {CHAT}: its tokens are in the plan input/output rows "
+            "at that model's rates, so its calls are priced at 0 per query") in out
+
+
+@pytest.mark.parametrize("rerank, fault", [
+    ({"model_id": RERANK, "kind": "listwise"}, "must be a priced chat model for the listwise"),
+    ({"model_id": RERANK, "per_1k_queries": 2.0, "kind": "cohere"}, "rerank.kind must be one of"),
+    ({"model_id": RERANK, "kind": "bedrock"}, "rerank.per_1k_queries"),
+    ({"model_id": CHAT, "kind": "listwise", "per_1k_queries": -1}, "rerank.per_1k_queries"),
+])
+def test_a_malformed_rerank_price_entry_is_refused_naming_the_fault(rerank, fault):
+    with pytest.raises(cost.PriceError, match=fault):
+        cost.validate_prices(prices(rerank=rerank))

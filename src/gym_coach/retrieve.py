@@ -18,10 +18,22 @@ thing there is: at most 3 below-threshold paper hits of the same dense query (``
 ``coaching`` with nothing), or, for a ``history`` filter that selected nothing, one dense query for
 the question over ``source = hevy`` with no date floor. Otherwise ``[]``.
 
+``rerank: true`` (ticket 9a) reranks the thresholded paper list (the dense top ``top_k``) through
+``gym_coach.rerank`` to the reranker's top ``RERANK_TOP_N``, the rest after in dense order: on
+``evidence`` the passages; on ``coaching`` the paper list only, before ``coaching_order`` (sessions
+stay deterministic, and the two-papers-in-five guarantee holds); never on ``history``. The result's
+``rerank`` is ``{requested, applicable, applied, kind, model, error, input_tokens, output_tokens}``:
+``applicable`` is False for a ``history`` plan and for a result with no paper candidates; on any
+failure the dense order stands with ``error`` set; unconfigured is ``error: "not configured"`` with
+no call. A listwise rerank's tokens are ALSO added to ``usage.plan_input_tokens`` /
+``plan_output_tokens`` (the answer model's rates; ``answer._usage`` carries only those) and its
+model to ``usage.model_ids``; an applied Bedrock rerank adds its model id to ``usage.model_ids``.
+
 A passage's ``snippet`` is the whole chunk text (chunks are bounded at 2,400 characters by the
 chunker), since the answer model reads it; ``score`` is ``None`` for a deterministic pick.
 Environment: ``GC_BUCKET``, ``GC_VECTOR_BUCKET``, ``GC_INDEX``, ``GC_EMBED_MODEL``,
-``GC_ANSWER_MODEL``, ``GC_MIN_SIMILARITY``.
+``GC_ANSWER_MODEL``, ``GC_MIN_SIMILARITY``; optional ``GC_RERANK_KIND``, ``GC_RERANK_MODEL``,
+``GC_RERANK_REGION``.
 """
 
 from __future__ import annotations
@@ -34,7 +46,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
-from gym_coach import history
+from gym_coach import history, rerank
 from gym_coach.embed import embed_query
 from gym_coach.models import Chunk, epoch_days
 from gym_coach.prompts import PLAN_TOOL, PLAN_TOOL_NAME, plan_system
@@ -47,6 +59,7 @@ COACHING_SESSIONS_IN_TOP5 = 3
 COACHING_MIN_PAPERS_IN_TOP5 = 2
 PLAN_MAX_TOKENS = 300
 NEAREST = 3
+RERANK_TOP_N = 5
 
 
 def _last_sunday(year: int, month: int) -> date:
@@ -104,6 +117,10 @@ class Deps:
     index: VectorIndex
     min_similarity: float
     today: Callable[[], date] = london_today
+    rerank_kind: str | None = None  # GC_RERANK_KIND: "bedrock" | "listwise" | None
+    rerank_model: str | None = None  # GC_RERANK_MODEL
+    rerank_region: str | None = None  # GC_RERANK_REGION
+    rerank_client: Callable[[str, str | None], Any] = rerank.default_client
 
 
 def _new_usage() -> dict[str, Any]:
@@ -196,6 +213,36 @@ def _sessions(plan: dict[str, Any], deps: Deps) -> list[dict[str, Any]]:
     return [_passage(c, None) for c in chosen]
 
 
+def _new_rerank(requested: bool) -> dict[str, Any]:
+    return {"requested": requested, "applicable": False, "applied": False, "kind": None,
+            "model": None, "error": None, "input_tokens": 0, "output_tokens": 0}
+
+
+def _rerank_papers(
+    question: str, papers: list[dict[str, Any]], deps: Deps, usage: dict[str, Any],
+    record: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """The paper candidates reranked when asked and there are any; else as they came."""
+    record["applicable"] = bool(papers)
+    if not record["requested"] or not papers:
+        return papers
+    out = rerank.rerank(question, papers, RERANK_TOP_N, rerank.Config(
+        kind=deps.rerank_kind, model=deps.rerank_model, region=deps.rerank_region,
+        client_factory=deps.rerank_client, answer_client=deps.bedrock,
+        answer_model=deps.plan_model,
+    ))
+    record.update(applied=out.applied, kind=out.kind, model=out.model, error=out.error,
+                  input_tokens=out.input_tokens, output_tokens=out.output_tokens)
+    if out.kind == "listwise" and out.called:
+        # Billed at the answer model's rates: answer._usage carries plan tokens through.
+        _use_model(usage, out.model)
+        usage["plan_input_tokens"] += out.input_tokens
+        usage["plan_output_tokens"] += out.output_tokens
+    elif out.kind == "bedrock" and out.applied:
+        _use_model(usage, out.model)
+    return out.passages
+
+
 def coaching_order(
     sessions: list[dict[str, Any]], papers: list[dict[str, Any]], top_k: int
 ) -> list[dict[str, Any]]:
@@ -235,6 +282,7 @@ def retrieve(event: dict[str, Any], deps: Deps) -> dict[str, Any]:
         plan["until"] = deps.today().isoformat()
 
     nearest: list[dict[str, Any]] = []
+    record = _new_rerank(bool(event.get("rerank", False)))
     if plan["kind"] == "history":
         if plan["since"] or plan["until"] or plan["exercise"]:
             passages = _sessions(plan, deps)
@@ -250,20 +298,21 @@ def retrieve(event: dict[str, Any], deps: Deps) -> dict[str, Any]:
             passages = [_passage(c, s) for c, s in _dense(plan["query"], hevy, top_k, deps, usage)]
     elif plan["kind"] == "evidence":
         passages, below = _papers(plan["query"], top_k, deps, usage)
+        passages = _rerank_papers(question, passages, deps, usage, record)
         nearest = [] if passages else below
     else:
         papers, below = _papers(plan["query"], top_k, deps, usage)
+        papers = _rerank_papers(question, papers, deps, usage, record)
         passages = coaching_order(_sessions(plan, deps), papers, top_k)
         nearest = [] if passages else below
 
-    requested = bool(event.get("rerank", False))
     return {
         "passages": passages,
         # Only when passages is empty: at most NEAREST candidates that did not qualify.
         "nearest": nearest,
         "plan": plan,
-        # Applied from ticket 9; until then a request is recorded, never silently claimed.
-        "rerank": {"requested": requested, "applied": False, "model": None, "error": None},
+        # Never on history (applicable: False); a failure is recorded, never silently claimed.
+        "rerank": record,
         "usage": usage,
     }
 
@@ -283,6 +332,9 @@ def _deps_from_env() -> Deps:
             boto3.client("s3vectors"), os.environ["GC_VECTOR_BUCKET"], os.environ["GC_INDEX"]
         ),
         min_similarity=float(os.environ["GC_MIN_SIMILARITY"]),
+        rerank_kind=os.environ.get("GC_RERANK_KIND") or None,
+        rerank_model=os.environ.get("GC_RERANK_MODEL") or None,
+        rerank_region=os.environ.get("GC_RERANK_REGION") or None,
     )
 
 
