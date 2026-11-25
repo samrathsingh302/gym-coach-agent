@@ -558,3 +558,182 @@ def test_a_host_that_is_not_a_function_url_keeps_region_as_given():
     ask.ask("q", url=URL, region="eu-west-2", credentials=CREDS, transport=same)
     assert "/eu-west-2/lambda/" in {k.lower(): v for k, v in same.requests[0]["headers"].items()}[
         "authorization"]
+
+
+# --- round 3: one shape gate before any judging; nothing in the run crashes on an answer ---------
+
+
+def cited_answer() -> dict:
+    """A real two-sentence cited answer through the real validator: PASS for expect answer."""
+    result = asked(FakeEndpoint([f"Pressing is up [{S1.id}]. Volume helps [{P1.id}]."]))
+    assert smoke.judge(q("a", "answer", [S1.id]), result)[0] is True
+    return result
+
+
+def test_the_gate_accepts_every_answer_the_server_builds():
+    empty = {**_retrieved(), "passages": [], "nearest": []}
+    for result in (cited_answer(), medical_refusal(), asked(FakeEndpoint(retrieved=empty)),
+                   asked(FakeEndpoint(["Pressing is up.", "Still uncited."]))):
+        assert smoke.validate_shape(result) is None, result
+    assert smoke.validate_shape is ask.validate_shape  # one gate, not two
+
+
+@pytest.mark.parametrize("nearest", [True, 1, "paper:x#1", {"id": "x"}, [None], [""], [{}]],
+                         ids=["true", "1", "a-string", "a-dict", "[None]", "[empty]", "[{}]"])
+def test_a_refusal_with_a_malformed_nearest_is_a_fail_naming_the_field(tmp_path, capsys, nearest):
+    # The verifier's seven round-2 repros: each scored PASS, five crashed report().
+    result = medical_refusal()
+    result["nearest"] = nearest
+    passed, why = smoke.judge(q("r", "refuse", []), result)
+    assert not passed and why.startswith("malformed answer JSON: nearest"), why
+    # ...and the whole run: one FAIL row, a report, exit 1, no traceback.
+    path = write_set(tmp_path, [q("r", "refuse", [], "is my knee pain a tear")])
+    out = tmp_path / "o.md"
+    rc = smoke.main(["--questions", str(path), "--out", str(out), "--baseline",
+                     str(tmp_path / "b.json")], asker_factory=lambda _a: lambda _q: (result, 9),
+                    retrieve_factory=fake_retrieve, today=lambda: DAY)
+    assert rc == 1 and "passed 0 of 1 (required 1): FAIL" in out.read_text(encoding="utf-8")
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("field, value, says", [
+    ("citations", {S1.id: 1}, "answer[0].citations: "),  # the verifier's dict-citations repro
+    ("citations", [[S1.id]], "answer[0].citations[0]: "),  # a nested citation list
+    ("answer", "Pressing is up.", "answer: "),
+    ("answer", {"sentence": "Pressing is up.", "citations": [S1.id]}, "answer: "),
+    ("answer", ["Pressing is up."], "answer[0]: "),
+])
+def test_a_malformed_sentence_or_answer_is_a_fail_naming_the_field(field, value, says):
+    result = cited_answer()
+    if field == "citations":
+        result["answer"][0]["citations"] = value
+    else:
+        result["answer"] = value
+    passed, why = smoke.judge(q("a", "answer", [S1.id]), result)
+    assert not passed and why.startswith(f"malformed answer JSON: {says}"), why
+
+
+def test_a_reason_sentence_appears_at_most_once_in_a_refusal():
+    medical, scope = REASON_SENTENCES["medical"], REASON_SENTENCES["scope"]
+    for reasons, ok in (([], True), ([medical], True), ([scope], True),
+                        ([medical, medical], False), ([medical, scope], False)):
+        result = medical_refusal()
+        result["answer"][1:] = [{"sentence": s, "citations": []} for s in reasons]
+        passed, why = smoke.judge(q("r", "refuse", []), result)
+        assert passed is ok, (reasons, why)
+        if not ok:
+            assert why.startswith("a refusal with more than one reason sentence"), why
+
+
+def test_a_judge_that_raises_is_one_fail_row(monkeypatch):
+    def broken(_q, _r):
+        raise KeyError("sentence")
+
+    answer = cited_answer()  # built before the judge is broken (it judges its own base)
+    monkeypatch.setattr(smoke, "judge", broken)
+    rows = smoke.run([q("a", "answer", [S1.id]), q("b", "answer", [S1.id])],
+                     lambda _q: (answer, 3))
+    said = [(r["passed"], r["why"]) for r in rows]
+    assert said == [(False, "judge failed: KeyError('sentence')")] * 2
+
+
+REPLACEMENTS = (None, True, False, 0, 1, "", "x", [], [None], [""], [{}], {}, {"id": ""})
+EXPECTS = smoke.EXPECTS
+
+
+def _paths(value, path=()):
+    """Every position in a JSON value, the root included."""
+    yield path
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(
+        value, list) else ()
+    for key, child in items:
+        yield from _paths(child, (*path, key))
+
+
+def mutated(base: dict, rng) -> object:
+    """``base`` with one random field, at a random depth, replaced by a random value."""
+    import copy
+
+    out = copy.deepcopy(base)
+    path = rng.choice(list(_paths(out)))
+    value = copy.deepcopy(rng.choice(REPLACEMENTS))
+    if not path:
+        return value
+    parent = out
+    for key in path[:-1]:
+        parent = parent[key]
+    parent[path[-1]] = value
+    return out
+
+
+def test_property_no_answer_json_crashes_the_gate_the_judge_the_renderers_or_the_run(tmp_path,
+                                                                                       capsys):
+    import random
+
+    rng = random.Random(0)
+    bases = [cited_answer(), medical_refusal()]
+    generated = [mutated(bases[i % 2], rng) for i in range(600)]
+    malformed_count = 0
+    for g in generated:
+        violation = smoke.validate_shape(g)
+        malformed_count += violation is not None
+        for expect in EXPECTS:
+            passed, why = smoke.judge(q("g", expect, [S1.id]), g)
+            if violation:
+                assert not passed and violation.partition(": ")[0] in why, (g, why)
+        shown, printed, count = ask.inline(g), ask.render(g), smoke.tokens(g)
+        assert isinstance(shown, str) and isinstance(printed, str)
+        assert count is None or type(count) is int
+        if violation:
+            assert len(shown) <= ask.CUT and printed.startswith("(malformed answer JSON: ")
+    assert 0 < malformed_count < len(generated)  # both sides of the gate were exercised
+
+    # main over the whole set: one row per (answer, expect), a report, exit 1, no traceback.
+    by_question = {f"g{i}": g for i, g in enumerate(generated)}
+    rows = [q(f"g{i}-{e}", e, [S1.id], f"g{i}") for i in range(len(generated)) for e in EXPECTS]
+    path = write_set(tmp_path, rows)
+    out = tmp_path / "o.md"
+    rc = smoke.main(["--questions", str(path), "--out", str(out), "--baseline",
+                     str(tmp_path / "b.json")],
+                    asker_factory=lambda _a: lambda question: (by_question[question], 7),
+                    retrieve_factory=fake_retrieve, today=lambda: DAY)
+    err = capsys.readouterr().err
+    assert rc == 1 and "Traceback" not in err and not (tmp_path / "b.json").exists()
+    table = [line for line in out.read_text(encoding="utf-8").splitlines()
+             if line.startswith("| g")]
+    assert len(table) == len(rows)
+    assert all(len(line.split(" | ")) == len(smoke.COLUMNS) for line in table)
+
+
+def test_a_failed_baseline_write_is_one_line_and_exit_1(tmp_path, capsys):
+    path = write_set(tmp_path, SET)
+    out, base = tmp_path / "smoke-x.md", tmp_path / "a-directory"
+    base.mkdir()
+    rc = smoke.main(["--questions", str(path), "--out", str(out), "--baseline", str(base),
+                     "--require-pass", "2"], asker_factory=fake_asker,
+                    retrieve_factory=fake_retrieve, today=lambda: DAY)
+    err = capsys.readouterr().err
+    assert rc == 1 and out.exists() and base.is_dir()
+    assert err.startswith("smoke: baseline not written — cannot write") and "Traceback" not in err
+    assert err.strip().count("\n") == 0
+
+
+def test_frozen_credentials_that_cannot_be_read_are_one_ask_line_and_exit_1(no_aws_profiles,
+                                                                             tmp_path, capsys):
+    # A real credential_process whose reply is already expired: botocore's get_frozen_credentials()
+    # raises a plain RuntimeError (not a BotoCoreError). Synthetic AWS home; no network.
+    script = tmp_path / "expired_creds.py"
+    script.write_text(
+        "import json\nprint(json.dumps({'Version': 1, 'AccessKeyId': 'AKIDEXAMPLE6A', "
+        "'SecretAccessKey': 'dummy', 'SessionToken': 'dummy', "
+        "'Expiration': '2000-01-01T00:00:00Z'}))\n", encoding="utf-8")
+    config = tmp_path / "aws-config"
+    py = Path(sys.executable).as_posix()
+    with config.open("a", encoding="utf-8") as fh:
+        fh.write(f'[profile expired-6a]\ncredential_process = "{py}" "{script.as_posix()}"\n')
+    endpoint = FakeEndpoint()
+    rc = ask.main(["--question", "q", "--url", URL, "--profile", "expired-6a"], transport=endpoint)
+    err = capsys.readouterr().err
+    assert rc == 1 and err.startswith("ask: profile 'expired-6a': "), err
+    assert "expired" in err and err.strip().count("\n") == 0 and "Traceback" not in err
+    assert endpoint.requests == []

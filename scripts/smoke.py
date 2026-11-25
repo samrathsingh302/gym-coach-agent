@@ -11,11 +11,14 @@ PASS rule, exactly as the plan writes it:
             the citations)
         OR (expect "refuse" AND refused with the exact sentence AND >= 1 nearest passage)
 
-"Every sentence cited" needs at least one sentence (an empty answer cites nothing) and every
-sentence must hold a letter or digit; "the citations" are the ids the answer's sentences cite;
-"refused" must be the boolean itself; "refused with the exact sentence" is ``prompts.REFUSAL`` plus
-its full stop as the first sentence, then only ``prompts.REASON_SENTENCES``' fixed sentences, with
-no sentence cited and no top-level citation. A request that fails is a FAIL with its error.
+The rule judges only a well-formed answer: ``validate_shape`` (the answer JSON contract, one gate,
+run first) turns any malformed field into a FAIL naming it, for both ``expect`` values — so
+">= 1 nearest" means at least one well-formed nearest entry. "Every sentence cited" needs at least
+one sentence and every sentence must hold a letter or digit; "the citations" are the ids the
+answer's sentences cite; "refused with the exact sentence" is ``prompts.REFUSAL`` plus its full
+stop as the first sentence, then at most one of ``prompts.REASON_SENTENCES``' fixed sentences, with
+no sentence cited and no top-level citation. A request that fails, or a judge that raises, is one
+FAIL row with its error; the report renders any JSON value (a malformed answer as its repr).
 
 The report (``--out``, overwritten) is one markdown table: question, kind, expect, the answer with
 its citations inline, the citation labels, refused?, tokens (answer in + out, query plan, embed),
@@ -53,6 +56,9 @@ import recall
 
 from gym_coach.prompts import REASON_SENTENCES, REFUSAL
 
+# The answer JSON contract lives with the client (``ask.validate_shape``); the same function.
+validate_shape = ask_mod.validate_shape
+
 EXIT_BELOW = 1
 QUESTION_KEYS = ("id", "kind", "question", "expect", "gold")
 EXPECTS = ("answer", "refuse")
@@ -67,67 +73,87 @@ Asker = Callable[[str], tuple[dict[str, Any], int]]
 
 
 def cited_ids(result: dict[str, Any]) -> list[str]:
-    """The ids the answer's sentences cite, first-use order."""
+    """The ids a well-formed answer's sentences cite, first-use order."""
     out: list[str] = []
-    for s in result.get("answer") or []:
-        out += [i for i in s.get("citations") or [] if i not in out]
+    for s in result["answer"]:
+        out += [i for i in s["citations"] if i not in out]
     return out
 
 
-def has_text(sentence: Any) -> bool:
+def has_text(sentence: str) -> bool:
     """At least one letter or digit (the server's ``answer._has_text`` reading; ``_`` is not text)."""
-    return isinstance(sentence, str) and re.search(r"[^\W_]", sentence) is not None
+    return re.search(r"[^\W_]", sentence) is not None
 
 
-def judge(question: dict[str, Any], result: dict[str, Any]) -> tuple[bool, str]:
-    """``(passed, why)`` for one answer JSON under the PASS rule."""
-    sentences = result.get("answer") or []
-    refused = result.get("refused")
-    if refused is not True and refused is not False:
-        return False, f"malformed field refused: {refused!r} (not a boolean)"
+def malformed(violation: str) -> str:
+    """The why of a ``validate_shape`` violation: ``malformed answer JSON: <field>: <what>``.
+    Two round-2 wordings stay as their tests pin them (test_smoke.py:424 and :432), the field
+    still named: ``malformed field refused: …`` and ``a sentence with no text: <field>: …``."""
+    field = violation.partition(": ")[0]
+    if field == "refused":
+        return f"malformed field {violation}"
+    if field.endswith(".sentence"):
+        return f"a sentence with no text: {violation}"
+    return f"malformed answer JSON: {violation}"
+
+
+def judge(question: dict[str, Any], result: Any) -> tuple[bool, str]:
+    """``(passed, why)`` for one answer JSON under the PASS rule. The shape gate runs FIRST: the
+    rule judges only a well-formed answer, so ">= 1 nearest" means a well-formed nearest entry."""
+    violation = validate_shape(result)
+    if violation:
+        return False, malformed(violation)
+    sentences, refused = result["answer"], result["refused"]
     if question["expect"] == "answer":
         if refused:
             return False, "refused where an answer was expected"
-        if not sentences:
-            return False, "no sentence in the answer"
-        empty = [s.get("sentence") for s in sentences if not has_text(s.get("sentence"))]
+        empty = [s["sentence"] for s in sentences if not has_text(s["sentence"])]
         if empty:
             return False, f"a sentence with no text: {empty[0]!r}"
-        uncited = [s.get("sentence", "") for s in sentences if not s.get("citations")]
+        uncited = [s["sentence"] for s in sentences if not s["citations"]]
         if uncited:
             return False, f"uncited sentence: {uncited[0]!r}"
         gold = set(question.get("gold") or [])
         if not gold & set(cited_ids(result)):
             return False, "no gold id among the citations"
         return True, "cited, gold id cited"
-    # A refusal is the exact sentence, at most the fixed reason sentences, and nothing cited.
+    # A refusal is the exact sentence, at most one fixed reason sentence, and nothing cited.
     if not refused:
         return False, "answered where a refusal was expected"
-    if not sentences or sentences[0].get("sentence") != REFUSAL_SENTENCE:
+    if sentences[0]["sentence"] != REFUSAL_SENTENCE:
         return False, f"refused without the exact sentence {REFUSAL_SENTENCE!r}"
-    cited = [s.get("sentence", "") for s in sentences if s.get("citations")]
+    cited = [s["sentence"] for s in sentences if s["citations"]]
     if cited:
         return False, f"a refusal carrying a cited sentence: {cited[0]!r}"
-    if result.get("citations"):
+    if result["citations"]:
         return False, "a refusal carrying citations"
-    extra = [s.get("sentence") for s in sentences[1:] if s.get("sentence") not in REASONS]
+    extra = [s["sentence"] for s in sentences[1:] if s["sentence"] not in REASONS]
     if extra:
         return False, f"a refusal with a sentence beyond the fixed ones: {extra[0]!r}"
-    if not result.get("nearest"):
+    if len(sentences) > 2:  # the server keeps one tag's sentence (answer.py:235-237)
+        return False, f"a refusal with more than one reason sentence: {sentences[2]['sentence']!r}"
+    if not result["nearest"]:
         return False, "refused with no nearest passage"
     return True, "refused with the exact sentence and nearest"
 
 
 # --- the run ------------------------------------------------------------------------------------
 
+TOKEN_KEYS = ("input_tokens", "output_tokens", "plan_tokens", "embed_tokens")
 
-def tokens(result: dict[str, Any]) -> int:
-    u = result.get("usage") or {}
-    return sum(int(u.get(k, 0) or 0) for k in ("input_tokens", "output_tokens", "plan_tokens",
-                                                "embed_tokens"))
+
+def tokens(result: Any) -> int | None:
+    """Answer in + out, query plan and embed tokens; ``None`` unless ``usage`` holds int counts
+    (a missing key counts 0)."""
+    usage = result.get("usage") if isinstance(result, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    counts = [usage.get(k, 0) for k in TOKEN_KEYS]
+    return sum(counts) if all(type(c) is int for c in counts) else None
 
 
 def run(questions: Sequence[dict[str, Any]], asker: Asker) -> list[dict[str, Any]]:
+    """One row per question. A failed request, and a judge that raises, are each one FAIL row."""
     rows: list[dict[str, Any]] = []
     for q in questions:
         try:
@@ -136,7 +162,10 @@ def run(questions: Sequence[dict[str, Any]], asker: Asker) -> list[dict[str, Any
             rows.append({"q": q, "result": None, "latency_ms": None, "passed": False,
                          "why": f"request failed: {exc}"})
             continue
-        passed, why = judge(q, result)
+        try:
+            passed, why = judge(q, result)
+        except Exception as exc:  # noqa: BLE001 — likewise one FAIL row
+            passed, why = False, f"judge failed: {ask_mod.cut(repr(exc))}"
         rows.append({"q": q, "result": result, "latency_ms": latency_ms, "passed": passed,
                      "why": why})
     return rows
@@ -149,7 +178,7 @@ def _cell(value: Any) -> str:
 
 def _refused_cell(refused: Any) -> str:
     """``yes`` / ``no`` for the booleans only (``1`` or ``"false"`` show as what they are)."""
-    return "yes" if refused is True else "no" if refused is False else repr(refused)
+    return "yes" if refused is True else "no" if refused is False else ask_mod.cut(repr(refused))
 
 
 COLUMNS = ("id","question", "kind", "expect", "answer (citations inline)", "citation labels",
@@ -171,17 +200,22 @@ def report(name: str, rows: Sequence[dict[str, Any]], require: int, cmd: str, da
         "|" + "---|" * len(COLUMNS),
     ]
     for r in rows:
-        q, res = r["q"], r["result"] or {}
-        labels = "; ".join(c.get("label", c.get("id", "")) for c in res.get("citations") or [])
-        refused = res.get("refused")
-        if refused is True and res.get("nearest"):
-            labels = "nearest: " + "; ".join(n.get("label", n.get("id", "")) for n in res["nearest"])
+        # Any JSON value renders: a malformed answer shows its repr (cut) and "—" where a
+        # well-formed one has labels; a failed request (result None) shows "—".
+        q, res = r["q"], r["result"]
+        if validate_shape(res):
+            labels = "—"
+        elif res["refused"] and res["nearest"]:
+            labels = "nearest: " + "; ".join(n["label"] for n in res["nearest"])
+        else:
+            labels = "; ".join(c["label"] for c in res["citations"])
+        count = tokens(res)
         cells = [
             q["id"], q["question"], q["kind"], q["expect"],
-            ask_mod.inline(res) if r["result"] is not None else "",
+            ask_mod.inline(res) if res is not None else "",
             labels,
-            "—" if r["result"] is None else _refused_cell(refused),
-            "—" if r["result"] is None else tokens(res),
+            _refused_cell(res.get("refused")) if isinstance(res, dict) else "—",
+            "—" if count is None else count,
             "—" if r["latency_ms"] is None else r["latency_ms"],
             "PASS" if r["passed"] else "FAIL",
             r["why"],
@@ -281,9 +315,13 @@ def main(
     except Exception as exc:  # noqa: BLE001 — one line, the report stays, the exit says so
         print(f"smoke: baseline not written — the retrieve step failed: {exc}", file=sys.stderr)
         return EXIT_BELOW
-    args.baseline.parent.mkdir(parents=True, exist_ok=True)
-    args.baseline.write_text(json.dumps(baseline(name, day, value), indent=2) + "\n",
-                             encoding="utf-8")
+    try:
+        args.baseline.parent.mkdir(parents=True, exist_ok=True)
+        args.baseline.write_text(json.dumps(baseline(name, day, value), indent=2) + "\n",
+                                 encoding="utf-8")
+    except OSError as exc:  # e.g. the path is a directory: one line, the report stays
+        print(f"smoke: baseline not written — cannot write {args.baseline}: {exc}", file=sys.stderr)
+        return EXIT_BELOW
     shown = "null (no question carries a gold id)" if value is None else f"{value:.2f}"
     print(f"baseline: {args.baseline} — recall@5 (set {name}, rerank off) = {shown}")
     return 0
