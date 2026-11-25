@@ -15,6 +15,8 @@ from datetime import date
 from pathlib import Path
 
 import boto3
+import botocore.loaders
+import botocore.session
 import pytest
 from botocore.stub import Stubber
 
@@ -54,12 +56,23 @@ def _isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(aws_check, "VARS_PATH", tmp_path / "infra" / "variables.tf")
 
 
+# One botocore data loader for the suite: the service models are parsed once, not per test (the
+# suite stays well inside its 2-minute bound). It holds model JSON only - each test still gets a
+# fresh session, so config and credentials stay per test.
+_LOADER = botocore.loaders.create_loader()
+
+
 class FakeSession:
     """Hands out pre-stubbed clients; asking for an unstubbed service fails the test."""
 
     def __init__(self, services: list[str] | None = None) -> None:
+        core = botocore.session.Session()
+        core.register_component("data_loader", _LOADER)
         self._boto = boto3.Session(aws_access_key_id=FAKE_KEY_ID,
-                                   aws_secret_access_key="fake-secret", region_name="eu-west-2")
+                                   aws_secret_access_key="fake-secret", region_name="eu-west-2",
+                                   botocore_session=core)
+        # boto3 appends its own data path to the loader on every Session; keep each path once
+        _LOADER.search_paths[:] = list(dict.fromkeys(_LOADER.search_paths))
         self._services = services if services is not None else self._boto.get_available_services()
         self.clients: dict[str, object] = {}
         self.stubs: dict[str, Stubber] = {}
@@ -90,17 +103,35 @@ def _identity(sess: FakeSession, account: str = ACCOUNT, arn: str = USER_ARN) ->
     )
 
 
-def _credits(sess: FakeSession, amount: float | None = 120.0) -> None:
-    sess.stub("ce", "us-east-1").add_response(
-        "get_cost_and_usage",
-        {"ResultsByTime": [{"Total": {"UnblendedCost": {"Amount": "0.42", "Unit": "USD"}}}]},
-        {"TimePeriod": {"Start": "2026-11-01", "End": "2026-11-26"}, "Granularity": "MONTHLY",
-         "Metrics": ["UnblendedCost"]},
-    )
+CE_PARAMS = {"TimePeriod": {"Start": "2026-11-01", "End": "2026-11-26"}, "Granularity": "MONTHLY",
+             "Metrics": ["UnblendedCost"]}
+
+
+def _plan_state(amount, unit: str = "USD") -> dict:
     state = {"accountId": ACCOUNT, "accountPlanType": "FREE", "accountPlanStatus": "ACTIVE"}
     if amount is not None:
-        state["accountPlanRemainingCredits"] = {"amount": amount, "unit": "USD"}
-    sess.stub("freetier", "us-east-1").add_response("get_account_plan_state", state, {})
+        state["accountPlanRemainingCredits"] = {"amount": amount, "unit": unit}
+    return state
+
+
+def _credits(sess: FakeSession, amount: float | None = 120.0, unit: str = "USD",
+             ce_error: str | None = None, freetier_error: str | None = None) -> None:
+    ce = sess.stub("ce", "us-east-1")
+    if ce_error:
+        ce.add_client_error("get_cost_and_usage", service_error_code=ce_error,
+                            http_status_code=400, expected_params=CE_PARAMS)
+    else:
+        ce.add_response(
+            "get_cost_and_usage",
+            {"ResultsByTime": [{"Total": {"UnblendedCost": {"Amount": "0.42", "Unit": "USD"}}}]},
+            CE_PARAMS,
+        )
+    ft = sess.stub("freetier", "us-east-1")
+    if freetier_error:
+        ft.add_client_error("get_account_plan_state", service_error_code=freetier_error,
+                            http_status_code=403, expected_params={})
+    else:
+        ft.add_response("get_account_plan_state", _plan_state(amount, unit), {})
 
 
 def _profile(pid: str, name: str, status: str = "ACTIVE") -> dict:
@@ -148,15 +179,53 @@ def _vectors(sess: FakeSession) -> None:
     sess.stub("s3vectors").add_response("list_vector_buckets", {"vectorBuckets": []}, {})
 
 
-def _bucket_exists(sess: FakeSession) -> Stubber:
+PAB_ON = {"BlockPublicAcls": True, "IgnorePublicAcls": True, "BlockPublicPolicy": True,
+          "RestrictPublicBuckets": True}
+OWNED = {"Bucket": BUCKET, "ExpectedBucketOwner": ACCOUNT}
+
+
+def _bucket_exists(sess: FakeSession, pab: dict | None = PAB_ON, versioning: str | None = "Enabled"
+                   ) -> Stubber:
+    """head_bucket answers, then the two reads: the public-access block and versioning."""
     st = sess.stub("s3")
-    st.add_response("head_bucket", {}, {"Bucket": BUCKET, "ExpectedBucketOwner": ACCOUNT})
+    st.add_response("head_bucket", {}, OWNED)
+    if pab is None:
+        st.add_client_error("get_public_access_block",
+                            service_error_code="NoSuchPublicAccessBlockConfiguration",
+                            http_status_code=404, expected_params=OWNED)
+    else:
+        st.add_response("get_public_access_block", {"PublicAccessBlockConfiguration": pab}, OWNED)
+    st.add_response("get_bucket_versioning", {} if versioning is None else {"Status": versioning},
+                    OWNED)
     return st
 
 
-def _all_ok(**credit_kw) -> FakeSession:
+class Raising:
+    """A client whose every call raises ``exc`` - for errors Stubber cannot raise (not ClientError)."""
+
+    def __init__(self, exc: Exception) -> None:
+        self.exc = exc
+
+    def __getattr__(self, name: str):
+        def call(**_kw):
+            raise self.exc
+
+        return call
+
+
+class Answers:
+    """A client returning fixed dicts per operation - for responses Stubber's validator refuses."""
+
+    def __init__(self, **ops: dict) -> None:
+        self.ops = ops
+
+    def __getattr__(self, name: str):
+        return lambda **_kw: self.ops[name]
+
+
+def _all_ok(arn: str = USER_ARN, **credit_kw) -> FakeSession:
     sess = FakeSession()
-    _identity(sess)
+    _identity(sess, arn=arn)
     _credits(sess, **credit_kw)
     _bedrock(sess)
     _vectors(sess)
@@ -341,14 +410,15 @@ def test_state_bucket_created_with_location_versioning_and_public_access_block(c
     st.add_response("create_bucket", {"Location": f"/{BUCKET}"},
                     {"Bucket": BUCKET,
                      "CreateBucketConfiguration": {"LocationConstraint": "eu-west-2"}})
-    st.add_response("put_bucket_versioning", {},
-                    {"Bucket": BUCKET, "VersioningConfiguration": {"Status": "Enabled"},
-                     "ExpectedBucketOwner": ACCOUNT})
+    # round 2: the public-access block is put BEFORE versioning (Stubber enforces the order)
     st.add_response("put_public_access_block", {},
                     {"Bucket": BUCKET, "ExpectedBucketOwner": ACCOUNT,
                      "PublicAccessBlockConfiguration": {
                          "BlockPublicAcls": True, "IgnorePublicAcls": True,
                          "BlockPublicPolicy": True, "RestrictPublicBuckets": True}})
+    st.add_response("put_bucket_versioning", {},
+                    {"Bucket": BUCKET, "VersioningConfiguration": {"Status": "Enabled"},
+                     "ExpectedBucketOwner": ACCOUNT})
     assert _run(sess, "--create-state-bucket") == 0
     assert (f"tfstate bucket: ok ({BUCKET} created in eu-west-2: versioning on, public access "
             "blocked)") in capsys.readouterr().out
@@ -411,4 +481,360 @@ def test_no_access_key_id_is_ever_printed(capsys, extra):
     if extra:
         report = json.loads(captured.out)
         assert report["exit"] == 0 and report["answer_model"]["id"] == HAIKU_ID
+    sess.done()
+
+
+# --- round 2: the credit floor never passes an unusable figure ------------------------------------
+
+
+@pytest.mark.parametrize("typed", ["nan", "NaN", "inf", "-inf", "-5", "-0.01", "fifty"])
+def test_typed_credits_that_are_not_a_finite_amount_are_an_argparse_error(capsys, typed):
+    sess = FakeSession()  # nothing stubbed: any client call would fail the test
+    with pytest.raises(SystemExit) as stop:
+        _run(sess, f"--credits-usd={typed}")
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert "--credits-usd" in err and "is not a finite USD amount >= 0" in err
+    assert sess.clients == {}
+    assert not aws_check.VARS_PATH.exists()
+
+
+@pytest.mark.parametrize(("amount", "unit"), [
+    (float("nan"), "USD"), (float("inf"), "USD"), (-1.0, "USD"), (120.0, "EUR")])
+def test_an_unusable_api_balance_is_unknown_and_refused_with_the_ask(capsys, amount, unit):
+    sess = FakeSession()
+    _identity(sess)
+    _credits(sess, amount=amount, unit=unit)
+    assert _run(sess, "--write-vars") == 3
+    out = capsys.readouterr().out
+    assert "credits: FAIL - UNKNOWN (console)" in out
+    assert "ledger item 1091" in out and "--credits-usd" in out
+    assert "bedrock" not in sess.clients
+    assert not aws_check.VARS_PATH.exists()
+    sess.done()
+
+
+def test_a_string_api_amount_is_unknown_and_refused(capsys):
+    # Stubber's validator refuses a string for a double, so a plain fake answers instead.
+    sess = FakeSession()
+    _identity(sess)
+    sess.stub("ce", "us-east-1").add_response(
+        "get_cost_and_usage",
+        {"ResultsByTime": [{"Total": {"UnblendedCost": {"Amount": "0.42", "Unit": "USD"}}}]},
+        CE_PARAMS)
+    sess.clients["freetier"] = Answers(get_account_plan_state=_plan_state("120"))
+    assert _run(sess) == 3
+    out = capsys.readouterr().out
+    assert "credits: FAIL - UNKNOWN (console) - remaining credit '120' is not a finite" in out
+    assert "bedrock" not in sess.clients
+    sess.done()
+
+
+def test_an_unusable_api_balance_falls_to_the_typed_ledger_figure(capsys):
+    sess = _all_ok(amount=float("nan"))
+    assert _run(sess, "--credits-usd", "80") == 0
+    assert "credits: USD 80.00 remaining (source: ledger 1091 via --credits-usd" in (
+        capsys.readouterr().out)
+    sess.done()
+
+
+@pytest.mark.parametrize(("api", "typed", "code"), [(30.0, "100", 3), (120.0, "10", 0)])
+def test_a_typed_figure_never_overrides_a_balance_the_api_returned(capsys, api, typed, code):
+    sess = FakeSession() if code else _all_ok(amount=api)
+    if code:
+        _identity(sess)
+        _credits(sess, amount=api)
+    assert _run(sess, "--credits-usd", typed) == code
+    out = capsys.readouterr().out
+    assert f"--credits-usd {float(typed):.2f} ignored: the API balance decides" in out
+    assert f"USD {api:.2f} remaining (source: API freetier GetAccountPlanState" in out
+    if code:
+        assert 'SPEC section 6: "Stop and ask if credits fall below $50."' in out
+        assert "bedrock" not in sess.clients
+    sess.done()
+
+
+def test_exactly_50_dollars_passes(capsys):
+    sess = _all_ok(amount=50.0)
+    assert _run(sess) == 0
+    assert "credits: USD 50.00 remaining" in capsys.readouterr().out
+    sess.done()
+
+
+def test_49_999_is_refused_and_the_message_prints_the_real_figure(capsys):
+    sess = FakeSession()
+    _identity(sess)
+    _credits(sess, amount=49.999)
+    assert _run(sess) == 3
+    out = capsys.readouterr().out
+    assert "REFUSED: credits USD 49.999 < USD 50" in out
+    assert "USD 50.00 <" not in out
+    sess.done()
+
+
+# --- round 2: every client error is a named line, never a traceback --------------------------------
+
+
+def test_an_sts_error_is_a_refusal_and_calls_nothing_else(capsys):
+    sess = FakeSession()
+    sess.stub("sts").add_client_error("get_caller_identity", service_error_code="ExpiredToken",
+                                      http_status_code=403)
+    assert _run(sess) == 3
+    out = capsys.readouterr().out
+    assert "account: FAIL - sts get_caller_identity ExpiredToken - the account is unproven" in out
+    assert "REFUSED: account unproven" in out
+    assert list(sess.clients) == ["sts"]
+    sess.done()
+
+
+def test_no_credentials_is_a_named_refusal(capsys):
+    from botocore.exceptions import NoCredentialsError
+
+    sess = FakeSession()
+    sess.clients["sts"] = Raising(NoCredentialsError())
+    assert _run(sess) == 3
+    out = capsys.readouterr().out
+    assert "account: FAIL - sts get_caller_identity NoCredentialsError" in out
+    assert list(sess.clients) == ["sts"]
+
+
+def test_a_missing_profile_is_a_named_refusal(capsys):
+    # no session injected: main builds boto3.Session(profile_name=...) over the empty tmp config
+    assert aws_check.main(BASE, today=TODAY) == 3
+    out = capsys.readouterr().out
+    assert "account: FAIL - profile gym-coach ProfileNotFound - the account is unproven" in out
+
+
+def test_a_cost_explorer_error_is_a_named_fail(capsys):
+    sess = FakeSession()
+    _identity(sess)
+    _credits(sess, ce_error="AccessDeniedException")
+    _bedrock(sess)
+    _vectors(sess)
+    _bucket_exists(sess)
+    assert _run(sess, "--write-vars") == 1
+    out = capsys.readouterr().out
+    assert "spend month-to-date: FAIL - get_cost_and_usage AccessDeniedException" in out
+    assert "RESULT: FAIL (spend month-to-date)" in out
+    assert not aws_check.VARS_PATH.exists()
+    sess.done()
+
+
+def test_freetier_access_denied_is_unknown_console(capsys):
+    sess = FakeSession()
+    _identity(sess)
+    _credits(sess, freetier_error="AccessDeniedException")
+    assert _run(sess) == 3
+    out = capsys.readouterr().out
+    assert ("credits: FAIL - UNKNOWN (console) - get_account_plan_state AccessDeniedException"
+            in out)
+    assert "bedrock" not in sess.clients
+    sess.done()
+
+
+def test_bedrock_errors_are_named_fails(capsys):
+    sess = FakeSession()
+    _identity(sess)
+    _credits(sess)
+    st = sess.stub("bedrock")
+    st.add_client_error("list_inference_profiles", service_error_code="ThrottlingException",
+                        http_status_code=429)
+    st.add_client_error("list_foundation_models", service_error_code="AccessDeniedException",
+                        http_status_code=403)
+    _vectors(sess)
+    _bucket_exists(sess)
+    assert _run(sess) == 1
+    out = capsys.readouterr().out
+    assert "answer model, Claude Haiku 5.5 (EU geo inference profile): FAIL - " \
+           "list_inference_profiles ThrottlingException" in out
+    assert "embed model, Titan Text Embeddings V2 (in-region, on demand): FAIL - " \
+           "list_foundation_models AccessDeniedException" in out
+    assert "RESULT: FAIL (answer model, embed model)" in out
+    sess.done()
+
+
+def test_an_s3vectors_error_is_a_named_fail(capsys):
+    sess = FakeSession()
+    _identity(sess)
+    _credits(sess)
+    _bedrock(sess)
+    sess.stub("s3vectors").add_client_error("list_vector_buckets",
+                                            service_error_code="AccessDeniedException",
+                                            http_status_code=403)
+    _bucket_exists(sess)
+    assert _run(sess) == 1
+    assert "s3vectors: FAIL - list_vector_buckets AccessDeniedException" in capsys.readouterr().out
+    sess.done()
+
+
+def _up_to_s3(sess: FakeSession) -> None:
+    _identity(sess)
+    _credits(sess)
+    _bedrock(sess)
+    _vectors(sess)
+
+
+def test_an_s3_connection_error_is_a_named_fail(capsys):
+    from botocore.exceptions import EndpointConnectionError
+
+    sess = FakeSession()
+    _up_to_s3(sess)
+    sess.clients["s3"] = Raising(EndpointConnectionError(endpoint_url="https://fixture.invalid"))
+    assert _run(sess, "--create-state-bucket") == 1
+    assert f"tfstate bucket: FAIL - {BUCKET}: head_bucket EndpointConnectionError" in (
+        capsys.readouterr().out)
+    sess.done()
+
+
+# --- round 2: the state bucket is verified, completed, and a midway failure is named ---------------
+
+
+def _fresh_bucket(sess: FakeSession) -> Stubber:
+    st = sess.stub("s3")
+    st.add_client_error("head_bucket", service_error_code="404", http_status_code=404,
+                        expected_params=OWNED)
+    st.add_response("create_bucket", {"Location": f"/{BUCKET}"},
+                    {"Bucket": BUCKET,
+                     "CreateBucketConfiguration": {"LocationConstraint": "eu-west-2"}})
+    return st
+
+
+def test_a_failure_after_create_bucket_names_the_step_and_the_rerun(capsys):
+    sess = FakeSession()
+    _up_to_s3(sess)
+    st = _fresh_bucket(sess)
+    st.add_client_error("put_public_access_block", service_error_code="AccessDenied",
+                        http_status_code=403)  # versioning is never attempted after it
+    assert _run(sess, "--create-state-bucket", "--write-vars") == 1
+    out = capsys.readouterr().out
+    assert (f"tfstate bucket: FAIL - {BUCKET} created, then put_public_access_block AccessDenied "
+            "failed - re-run with --create-state-bucket to complete it") in out
+    assert not aws_check.VARS_PATH.exists()
+    sess.done()
+
+
+def test_a_versioning_failure_after_create_names_that_step(capsys):
+    sess = FakeSession()
+    _up_to_s3(sess)
+    st = _fresh_bucket(sess)
+    st.add_response("put_public_access_block", {},
+                    {**OWNED, "PublicAccessBlockConfiguration": PAB_ON})
+    st.add_client_error("put_bucket_versioning", service_error_code="AccessDenied",
+                        http_status_code=403)
+    assert _run(sess, "--create-state-bucket") == 1
+    assert f"{BUCKET} created, then put_bucket_versioning AccessDenied failed" in (
+        capsys.readouterr().out)
+    sess.done()
+
+
+def test_an_existing_complete_bucket_is_head_and_two_reads_only(capsys):
+    sess = FakeSession()
+    _up_to_s3(sess)
+    _bucket_exists(sess)  # head, get_public_access_block, get_bucket_versioning - no put stubbed
+    assert _run(sess, "--create-state-bucket") == 0
+    assert f"tfstate bucket: ok ({BUCKET} exists, owner {ACCOUNT})" in capsys.readouterr().out
+    sess.done()  # all three reads were made
+
+
+@pytest.mark.parametrize(("pab", "versioning", "lacking"), [
+    (None, "Enabled", "public access block"),
+    ({**PAB_ON, "RestrictPublicBuckets": False}, "Enabled", "public access block"),
+    (PAB_ON, "Suspended", "versioning"),
+    (PAB_ON, None, "versioning"),
+])
+def test_an_existing_bucket_lacking_a_guard_fails_without_the_flag(capsys, pab, versioning,
+                                                                   lacking):
+    sess = FakeSession()
+    _up_to_s3(sess)
+    _bucket_exists(sess, pab=pab, versioning=versioning)
+    assert _run(sess, "--write-vars") == 1
+    out = capsys.readouterr().out
+    assert (f"tfstate bucket: FAIL - {BUCKET} exists but lacks {lacking} - re-run with "
+            "--create-state-bucket to complete it") in out
+    assert "RESULT: FAIL (tfstate bucket)" in out
+    assert not aws_check.VARS_PATH.exists()
+    sess.done()
+
+
+def test_an_existing_bucket_without_the_block_is_repaired_with_the_flag(capsys):
+    sess = FakeSession()
+    _up_to_s3(sess)
+    st = _bucket_exists(sess, pab=None)
+    st.add_response("put_public_access_block", {},
+                    {**OWNED, "PublicAccessBlockConfiguration": PAB_ON})
+    assert _run(sess, "--create-state-bucket") == 0
+    assert f"tfstate bucket: ok ({BUCKET} exists, owner {ACCOUNT}; put public access block)" in (
+        capsys.readouterr().out)
+    sess.done()
+
+
+def test_an_existing_bucket_lacking_both_puts_the_block_before_versioning(capsys):
+    sess = FakeSession()
+    _up_to_s3(sess)
+    st = _bucket_exists(sess, pab=None, versioning="Suspended")
+    st.add_response("put_public_access_block", {},
+                    {**OWNED, "PublicAccessBlockConfiguration": PAB_ON})
+    st.add_response("put_bucket_versioning", {},
+                    {**OWNED, "VersioningConfiguration": {"Status": "Enabled"}})
+    assert _run(sess, "--create-state-bucket") == 0
+    assert "put public access block and versioning)" in capsys.readouterr().out
+    sess.done()
+
+
+def test_an_unreadable_guard_on_an_existing_bucket_is_a_named_fail(capsys):
+    sess = FakeSession()
+    _up_to_s3(sess)
+    st = sess.stub("s3")
+    st.add_response("head_bucket", {}, OWNED)
+    st.add_response("get_public_access_block", {"PublicAccessBlockConfiguration": PAB_ON}, OWNED)
+    st.add_client_error("get_bucket_versioning", service_error_code="AccessDenied",
+                        http_status_code=403)
+    assert _run(sess, "--create-state-bucket") == 1
+    assert f"tfstate bucket: FAIL - {BUCKET}: get_bucket_versioning AccessDenied" in (
+        capsys.readouterr().out)
+    sess.done()
+
+
+# --- round 2: pins the verifier found right ------------------------------------------------------
+
+
+def test_an_ambiguous_haiku_match_is_a_named_fail_and_writes_nothing(capsys):
+    twin = _profile("eu.vendor.claude-haiku-5-5-fixture-v2:0", "EU Claude Haiku 5.5 v2")
+    sess = FakeSession()
+    _identity(sess)
+    _credits(sess)
+    _bedrock(sess, profiles=[HAIKU, twin, *OTHERS])
+    _vectors(sess)
+    _bucket_exists(sess)
+    assert _run(sess, "--write-vars") == 1
+    out = capsys.readouterr().out
+    assert "answer model, Claude Haiku 5.5 (EU geo inference profile): FAIL - ambiguous: 2" in out
+    assert HAIKU_ID in out and "fixture-v2:0" in out
+    assert not aws_check.VARS_PATH.exists()
+    sess.done()
+
+
+@pytest.mark.parametrize("arn", [
+    f"arn:aws:iam::{ACCOUNT}:root",
+    f"arn:aws-us-gov:iam::{ACCOUNT}:root",
+    f"arn:aws-cn:iam::{ACCOUNT}:root",
+])
+def test_root_in_every_partition_is_refused(capsys, arn):
+    sess = FakeSession()
+    _identity(sess, arn=arn)
+    assert _run(sess) == 3
+    assert "REFUSED: root credentials" in capsys.readouterr().out
+    assert list(sess.clients) == ["sts"]
+    sess.done()
+
+
+@pytest.mark.parametrize("arn", [
+    f"arn:aws:sts::{ACCOUNT}:assumed-role/root/root",
+    f"arn:aws:sts::{ACCOUNT}:federated-user/root",
+    f"arn:aws:iam::{ACCOUNT}:user/root",
+])
+def test_a_principal_merely_named_root_is_not_taken_for_root(capsys, arn):
+    sess = _all_ok(arn=arn)
+    assert _run(sess) == 0
+    assert f"account: {ACCOUNT} ({arn})" in capsys.readouterr().out
     sess.done()
