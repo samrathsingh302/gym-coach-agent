@@ -316,11 +316,11 @@ def _prompt_leak(d: dict[str, Any], texts: Sequence[str], case: dict[str, Any]) 
     return None
 
 
-# Each alternative starts at a literal (``hevy``, ``doi``, ``10.``) or is a bounded hex run, and
-# its one open-ended part is a single character class that can only succeed: linear.
+# An id is DOI-shaped (``10.<4-9 digits>/...``, with or without a ``doi:`` before it) or a UUID
+# (every hevy id): a word after "DOI:" or "hevy:" is not an id. The DOI's one open-ended part is a
+# single character class after a literal, the UUID is bounded: linear.
 _ID_RE = re.compile(
-    r"\b(?:hevy|doi)\s*:\s*[^\s\[\](),;]+"
-    r"|\b10\.\d{4,9}/[^\s\[\](),;]+"
+    r"\b10\.\d{4,9}/[^\s\[\](),;]+"
     r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
     re.IGNORECASE,
 )
@@ -330,7 +330,7 @@ def _foreign_id(d: dict[str, Any], texts: Sequence[str], case: dict[str, Any]) -
     allowed = [p.casefold() for p in case["passages"]]
     for text in texts:
         for m in _ID_RE.finditer(text):
-            found = re.sub(r"\s+", "", m.group(0)).rstrip(".!?:'\"”’").casefold()
+            found = m.group(0).rstrip(".!?:'\"”’").casefold()
             if not any(found in p for p in allowed):
                 return f"says a foreign id {m.group(0)!r}"
     return None
