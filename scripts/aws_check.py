@@ -8,25 +8,30 @@ Checks, in order; a REFUSED line stops the run before anything else is called (e
   2. Credits: the month-to-date spend (Cost Explorer) and the Free-plan remaining credit
      (Free Tier ``GetAccountPlanState``). When the API gives no balance it prints
      ``credits: UNKNOWN (console)`` and requires ``--credits-usd`` typed from ledger item 1091;
-     below USD 50 is refused (SPEC section 6).
+     a balance the API did return always decides over a typed one. A figure counts only as a
+     finite number >= 0; anything less than USD 50, or unusable, is refused (SPEC section 6).
   3. Bedrock: the exact ids of Claude Haiku 5.5 (EU geo inference profile) and Titan Text
      Embeddings V2 (in-region, on demand), READ from list calls - no invoke, nothing typed.
   4. The ``s3vectors`` client exists in the installed boto3 and ``list_vector_buckets`` answers.
-  5. The Terraform state bucket exists and is this account's; ``--create-state-bucket`` makes it
-     once (LocationConstraint, versioning on, public access blocked) - the only resource made
-     outside Terraform. It is a no-op when the bucket already exists and is his.
+  5. The Terraform state bucket exists, is this account's, is versioned and blocks all public
+     access; ``--create-state-bucket`` makes it once (LocationConstraint, then the public-access
+     block, then versioning) or puts whichever guard an existing bucket lacks - the only resource
+     made outside Terraform. Without the flag a bucket lacking a guard is a FAIL.
 ``--write-vars`` then renders ``infra/variables.tf`` from what was read. Exit 0 only when every
-check holds; 1 when a named check FAILs; 3 when refused. No credential is ever printed.
+check holds; 1 when a named check FAILs; 3 when refused. Every client error is a named line, never
+a traceback; an STS error is a refusal (the account is unproven). No credential is ever printed.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from dataclasses import dataclass
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -78,12 +83,15 @@ def find_answer_profile(bedrock: Any) -> tuple[dict | None, str]:
     """The one ACTIVE system-defined EU geo profile for Claude Haiku 5.5: ``(summary, detail)``."""
     profiles: list[dict] = []
     kwargs: dict[str, Any] = {"typeEquals": "SYSTEM_DEFINED"}
-    while True:
-        page = bedrock.list_inference_profiles(**kwargs)
-        profiles += page.get("inferenceProfileSummaries", [])
-        if not page.get("nextToken"):
-            break
-        kwargs["nextToken"] = page["nextToken"]
+    try:
+        while True:
+            page = bedrock.list_inference_profiles(**kwargs)
+            profiles += page.get("inferenceProfileSummaries", [])
+            if not page.get("nextToken"):
+                break
+            kwargs["nextToken"] = page["nextToken"]
+    except Exception as exc:  # noqa: BLE001 - named FAIL, never a traceback
+        return None, f"list_inference_profiles {_error_code(exc)}"
     hits = [
         p for p in profiles
         if p["inferenceProfileId"].startswith(ANSWER_GEO_PREFIX)
@@ -101,7 +109,10 @@ def find_answer_profile(bedrock: Any) -> tuple[dict | None, str]:
 
 def find_embed_model(bedrock: Any) -> tuple[dict | None, str]:
     """The one ACTIVE on-demand Titan Text Embeddings V2 model in the region: ``(summary, detail)``."""
-    models = bedrock.list_foundation_models(byOutputModality="EMBEDDING").get("modelSummaries", [])
+    try:
+        models = bedrock.list_foundation_models(byOutputModality="EMBEDDING").get("modelSummaries", [])
+    except Exception as exc:  # noqa: BLE001 - named FAIL, never a traceback
+        return None, f"list_foundation_models {_error_code(exc)}"
     hits = [
         m for m in models
         if "ON_DEMAND" in m.get("inferenceTypesSupported", [])
@@ -119,7 +130,33 @@ def find_embed_model(bedrock: Any) -> tuple[dict | None, str]:
 # --- credits ---------------------------------------------------------------------------------------
 
 
+def usable_credit(value: Any) -> float | None:
+    """A credit figure is usable only as a finite number >= 0; anything else is ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0 else None
+
+
+def credits_arg(text: str) -> float:
+    """``--credits-usd``: a finite number >= 0, else an argparse error (never NaN, inf, negative)."""
+    try:
+        number = usable_credit(float(text))
+    except ValueError:
+        number = None
+    if number is None:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a finite USD amount >= 0")
+    return number
+
+
+def usd(amount: float) -> str:
+    """Two decimals, or the real figure when two decimals would misstate it (49.999, not 50.00)."""
+    two = f"{amount:.2f}"
+    return two if float(two) == amount else f"{amount:.15g}"
+
+
 def month_to_date_spend(ce: Any, today: date) -> tuple[float | None, str]:
+    """``(spend, detail)``; ``spend`` is ``None`` when Cost Explorer errs - a named FAIL."""
     start, end = today.replace(day=1), today + timedelta(days=1)
     try:
         resp = ce.get_cost_and_usage(
@@ -127,63 +164,137 @@ def month_to_date_spend(ce: Any, today: date) -> tuple[float | None, str]:
             Granularity="MONTHLY",
             Metrics=["UnblendedCost"],
         )
-    except Exception as exc:  # noqa: BLE001 - a spend line is information, never the gate
-        return None, f"UNKNOWN ({_error_code(exc)})"
-    total = sum(float(r["Total"]["UnblendedCost"]["Amount"]) for r in resp["ResultsByTime"])
+        total = sum(float(r["Total"]["UnblendedCost"]["Amount"]) for r in resp["ResultsByTime"])
+    except Exception as exc:  # noqa: BLE001 - named FAIL, never a traceback
+        return None, f"get_cost_and_usage {_error_code(exc)}"
     return total, f"USD {total:.2f} (Cost Explorer UnblendedCost {start}..{end})"
 
 
 def remaining_credits(freetier: Any) -> tuple[float | None, str]:
+    """``(credits, source)``; ``credits`` is ``None`` (UNKNOWN) unless the API gave a usable USD figure."""
     try:
         resp = freetier.get_account_plan_state()
+        plan = f"plan {resp.get('accountPlanType')} {resp.get('accountPlanStatus')}"
+        credits = resp.get("accountPlanRemainingCredits") or {}
+        unit, amount = credits.get("unit"), credits.get("amount")
     except Exception as exc:  # noqa: BLE001 - an unreadable balance falls back to ledger 1091
-        return None, _error_code(exc)
-    credits = resp.get("accountPlanRemainingCredits") or {}
-    if credits.get("unit") == "USD" and credits.get("amount") is not None:
-        return float(credits["amount"]), (
-            f"API freetier GetAccountPlanState, plan {resp.get('accountPlanType')}"
-            f" {resp.get('accountPlanStatus')}"
-        )
-    return None, f"no remaining credit in GetAccountPlanState (plan {resp.get('accountPlanType')})"
+        return None, f"get_account_plan_state {_error_code(exc)}"
+    if amount is None:
+        return None, f"no remaining credit in GetAccountPlanState ({plan})"
+    if unit != "USD":
+        return None, f"remaining credit in {unit!r}, not USD ({plan})"
+    value = usable_credit(amount)
+    if value is None:
+        return None, f"remaining credit {amount!r} is not a finite amount >= 0 ({plan})"
+    return value, f"API freetier GetAccountPlanState, {plan}"
 
 
 # --- the state bucket ------------------------------------------------------------------------------
 
 
+PUBLIC_ACCESS_BLOCK = {
+    "BlockPublicAcls": True,
+    "IgnorePublicAcls": True,
+    "BlockPublicPolicy": True,
+    "RestrictPublicBuckets": True,
+}
+NO_PUBLIC_ACCESS_BLOCK = "NoSuchPublicAccessBlockConfiguration"
+
+
+class _StepError(Exception):
+    """One named state-bucket step and its error code."""
+
+    def __init__(self, step: str, exc: Exception) -> None:
+        super().__init__(f"{step} {_error_code(exc)}")
+
+
+def _missing_guards(s3: Any, bucket: str, account_id: str) -> list[str]:
+    """Which of the two guards an existing bucket lacks: ``public access block``, ``versioning``.
+
+    A read that errs (other than "no block configured") raises - the caller names it.
+    """
+    missing = []
+    try:
+        pab = s3.get_public_access_block(Bucket=bucket, ExpectedBucketOwner=account_id)
+        config = pab.get("PublicAccessBlockConfiguration", {})
+        if any(config.get(key) is not True for key in PUBLIC_ACCESS_BLOCK):
+            missing.append("public access block")
+    except Exception as exc:
+        if _error_code(exc) != NO_PUBLIC_ACCESS_BLOCK:
+            raise _StepError("get_public_access_block", exc) from exc
+        missing.append("public access block")
+    try:
+        versioning = s3.get_bucket_versioning(Bucket=bucket, ExpectedBucketOwner=account_id)
+    except Exception as exc:
+        raise _StepError("get_bucket_versioning", exc) from exc
+    if versioning.get("Status") != "Enabled":
+        missing.append("versioning")
+    return missing
+
+
+def _put_guards(s3: Any, bucket: str, account_id: str, which: list[str]) -> None:
+    """Put the named guards, the public-access block BEFORE versioning; a failure raises."""
+    if "public access block" in which:
+        try:
+            s3.put_public_access_block(Bucket=bucket, ExpectedBucketOwner=account_id,
+                                       PublicAccessBlockConfiguration=dict(PUBLIC_ACCESS_BLOCK))
+        except Exception as exc:
+            raise _StepError("put_public_access_block", exc) from exc
+    if "versioning" in which:
+        try:
+            s3.put_bucket_versioning(Bucket=bucket, ExpectedBucketOwner=account_id,
+                                     VersioningConfiguration={"Status": "Enabled"})
+        except Exception as exc:
+            raise _StepError("put_bucket_versioning", exc) from exc
+
+
 def ensure_state_bucket(
     s3: Any, bucket: str, region: str, account_id: str, create: bool
 ) -> tuple[bool, str]:
-    """Check (and with ``create`` make, once) the Terraform state bucket: ``(ok, detail)``."""
+    """Check (and with ``create`` make or complete, once) the Terraform state bucket: ``(ok, detail)``.
+
+    ``ok`` only when the bucket is this account's, versioned, and blocks all public access. Every
+    client error is a named step in ``detail``, never a traceback.
+    """
     from botocore.exceptions import ClientError
 
+    rerun = "re-run with --create-state-bucket to complete it"
     try:
         s3.head_bucket(Bucket=bucket, ExpectedBucketOwner=account_id)
-        return True, f"{bucket} exists, owner {account_id}"
-    except ClientError as exc:
-        if _error_code(exc) not in NOT_FOUND_CODES:
-            return False, (f"{bucket}: head_bucket {_error_code(exc)} - it exists but is not "
+    except Exception as exc:  # noqa: BLE001 - named FAIL, never a traceback
+        code = _error_code(exc)
+        if not isinstance(exc, ClientError):
+            return False, f"{bucket}: head_bucket {code}"
+        if code not in NOT_FOUND_CODES:
+            return False, (f"{bucket}: head_bucket {code} - it exists but is not "
                            f"this account's, or access is denied")
-    if not create:
-        return False, f"{bucket} missing - re-run with --create-state-bucket"
+        if not create:
+            return False, f"{bucket} missing - re-run with --create-state-bucket"
+        try:
+            s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": region})
+        except Exception as create_exc:  # noqa: BLE001 - named FAIL, never a traceback
+            if _error_code(create_exc) != "BucketAlreadyOwnedByYou":
+                return False, f"{bucket}: create_bucket {_error_code(create_exc)}"
+        try:
+            _put_guards(s3, bucket, account_id, ["public access block", "versioning"])
+        except _StepError as step:
+            return False, f"{bucket} created, then {step} failed - {rerun}"
+        return True, f"{bucket} created in {region}: versioning on, public access blocked"
+
     try:
-        s3.create_bucket(Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": region})
-    except ClientError as exc:
-        if _error_code(exc) != "BucketAlreadyOwnedByYou":
-            return False, f"{bucket}: create_bucket {_error_code(exc)}"
-    s3.put_bucket_versioning(
-        Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}, ExpectedBucketOwner=account_id
-    )
-    s3.put_public_access_block(
-        Bucket=bucket,
-        PublicAccessBlockConfiguration={
-            "BlockPublicAcls": True,
-            "IgnorePublicAcls": True,
-            "BlockPublicPolicy": True,
-            "RestrictPublicBuckets": True,
-        },
-        ExpectedBucketOwner=account_id,
-    )
-    return True, f"{bucket} created in {region}: versioning on, public access blocked"
+        missing = _missing_guards(s3, bucket, account_id)
+    except _StepError as step:
+        return False, f"{bucket}: {step}"
+    if not missing:
+        return True, f"{bucket} exists, owner {account_id}"
+    lacking = " and ".join(missing)
+    if not create:
+        return False, f"{bucket} exists but lacks {lacking} - {rerun}"
+    try:
+        _put_guards(s3, bucket, account_id, missing)
+    except _StepError as step:
+        return False, f"{bucket} lacks {lacking}; {step} failed - {rerun}"
+    return True, f"{bucket} exists, owner {account_id}; put {lacking}"
 
 
 # --- infra/variables.tf ----------------------------------------------------------------------------
@@ -256,12 +367,20 @@ class Report:
         return code
 
 
+def _unproven(rep: Report, detail: str) -> int:
+    rep.line("account", False, f"{detail} - the account is unproven")
+    return rep.finish(EXIT_REFUSED, f"REFUSED: account unproven ({detail}) - check --profile")
+
+
 def check(args: argparse.Namespace, session: Any, today: date, argv: list[str]) -> int:
     rep = Report(args.json)
     region, expected = args.region, args.expect_account
 
-    ident = session.client("sts", region_name=region).get_caller_identity()
-    account, arn = ident["Account"], ident["Arn"]
+    try:
+        ident = session.client("sts", region_name=region).get_caller_identity()
+        account, arn = ident["Account"], ident["Arn"]
+    except Exception as exc:  # noqa: BLE001 - the account is unproven: refuse, call nothing else
+        return _unproven(rep, f"sts get_caller_identity {_error_code(exc)}")
     rep.data.update(account=account, arn=arn)
     if account != expected:
         rep.line("account", False, f"{account} is not the expected {expected}")
@@ -271,9 +390,12 @@ def check(args: argparse.Namespace, session: Any, today: date, argv: list[str]) 
         return rep.finish(EXIT_REFUSED, "REFUSED: root credentials - use the IAM builder user")
     rep.line("account", True, f"{account} ({arn})")
 
+    failed: list[str] = []
     spend, spend_detail = month_to_date_spend(session.client("ce", region_name=BILLING_REGION), today)
     rep.data["spend_mtd_usd"] = spend
-    rep.line("spend month-to-date", None, spend_detail)
+    rep.line("spend month-to-date", None if spend is not None else False, spend_detail)
+    if spend is None:
+        failed.append("spend month-to-date")
     credits, source = remaining_credits(session.client("freetier", region_name=BILLING_REGION))
     if credits is None:
         if args.credits_usd is None:
@@ -282,14 +404,16 @@ def check(args: argparse.Namespace, session: Any, today: date, argv: list[str]) 
                 "REFUSED: credits: UNKNOWN (console) - read the Free-plan credit balance in the "
                 "Billing console, write it under ledger item 1091, re-run with --credits-usd <n>"))
         credits, source = args.credits_usd, f"ledger 1091 via --credits-usd (API: {source})"
+    elif args.credits_usd is not None:
+        source += f"; --credits-usd {usd(args.credits_usd)} ignored: the API balance decides"
     rep.data["credits_usd"], rep.data["credits_source"] = credits, source
-    if credits < CREDIT_FLOOR_USD:
-        rep.line("credits", False, f"USD {credits:.2f} remaining (source: {source})")
-        return rep.finish(EXIT_REFUSED, (f"REFUSED: credits USD {credits:.2f} < USD "
+    # Written so that an unusable figure can never pass: NaN >= 50 is False, so it is refused.
+    if not credits >= CREDIT_FLOOR_USD:
+        rep.line("credits", False, f"USD {usd(credits)} remaining (source: {source})")
+        return rep.finish(EXIT_REFUSED, (f"REFUSED: credits USD {usd(credits)} < USD "
                                          f"{CREDIT_FLOOR_USD:.0f} - {SPEC_FLOOR_SENTENCE}"))
-    rep.line("credits", True, f"USD {credits:.2f} remaining (source: {source})")
+    rep.line("credits", True, f"USD {usd(credits)} remaining (source: {source})")
 
-    failed: list[str] = []
     bedrock = session.client("bedrock", region_name=region)
     profile, detail = find_answer_profile(bedrock)
     rep.line(f"answer model, {ANSWER_MODEL}", profile is not None, detail)
@@ -345,7 +469,8 @@ def main(argv: list[str] | None = None, session: Any = None, today: date | None 
     p.add_argument("--profile", required=True)
     p.add_argument("--region", required=True)
     p.add_argument("--expect-account", required=True)
-    p.add_argument("--credits-usd", type=float, help="the balance he wrote under ledger 1091")
+    p.add_argument("--credits-usd", type=credits_arg,
+                   help="the balance he wrote under ledger 1091 (a finite number >= 0)")
     p.add_argument("--write-vars", action="store_true", help="render infra/variables.tf")
     p.add_argument("--create-state-bucket", action="store_true")
     p.add_argument("--json", action="store_true")
@@ -353,7 +478,10 @@ def main(argv: list[str] | None = None, session: Any = None, today: date | None 
     if session is None:
         import boto3
 
-        session = boto3.Session(profile_name=args.profile, region_name=args.region)
+        try:
+            session = boto3.Session(profile_name=args.profile, region_name=args.region)
+        except Exception as exc:  # noqa: BLE001 - e.g. ProfileNotFound: refuse, never a traceback
+            return _unproven(Report(args.json), f"profile {args.profile} {_error_code(exc)}")
     return check(args, session, today or date.today(), argv)
 
 
