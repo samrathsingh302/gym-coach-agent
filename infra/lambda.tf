@@ -1,6 +1,8 @@
 # Three Python 3.13 arm64 Lambdas from the zips scripts/package.py builds into build/, and one
 # function URL on answer with AWS_IAM auth (plan Q4 default). The zips are deterministic, so
 # source_code_hash only changes when the shipped bytes do.
+# Run `uv run python scripts/package.py` first: on a fresh clone build/*.zip do not exist yet, and
+# validate/plan fail at filebase64sha256 ("open ../build/<fn>.zip").
 
 locals {
   build_dir = "${path.module}/../build"
