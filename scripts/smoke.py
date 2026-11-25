@@ -11,16 +11,20 @@ PASS rule, exactly as the plan writes it:
             the citations)
         OR (expect "refuse" AND refused with the exact sentence AND >= 1 nearest passage)
 
-"Every sentence cited" needs at least one sentence (an empty answer cites nothing); "the
-citations" are the ids the answer's sentences cite; "the exact sentence" is ``prompts.REFUSAL``
-plus its full stop as the answer's first sentence. A request that fails is a FAIL with its error.
+"Every sentence cited" needs at least one sentence (an empty answer cites nothing) and every
+sentence must hold a letter or digit; "the citations" are the ids the answer's sentences cite;
+"refused" must be the boolean itself; "refused with the exact sentence" is ``prompts.REFUSAL`` plus
+its full stop as the first sentence, then only ``prompts.REASON_SENTENCES``' fixed sentences, with
+no sentence cited and no top-level citation. A request that fails is a FAIL with its error.
 
 The report (``--out``, overwritten) is one markdown table: question, kind, expect, the answer with
 its citations inline, the citation labels, refused?, tokens (answer in + out, query plan, embed),
-latency, PASS/FAIL and why. The exit code is 0 only when at least ``--require-pass`` questions pass
-(default: all of them); 3 on an empty set.
+latency, PASS/FAIL and why. ``--require-pass`` is 1 to the set size (default: all of them); question
+ids are unique. The exit code is 0 only when at least ``--require-pass`` questions pass AND the
+baseline is written; 1 otherwise; 3 on an empty set.
 
-It also writes ``--baseline`` (default ``eval/baseline.json``):
+Only a run that reaches ``--require-pass`` writes ``--baseline`` (default ``eval/baseline.json``;
+below the bar the file is left as it was):
 ``{set, date, recall_at_5: {off, on: null}, faithfulness_live: null, injections: null}`` — recall@5
 from the retrieve step, computed by ``eval/recall.py``'s own ``evaluate()`` (imported, never a
 second formula) over the DEPLOYED retrieve Lambda, or this checkout's code with ``--local``.
@@ -31,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 from collections.abc import Callable, Sequence
@@ -46,12 +51,13 @@ for _p in (HERE, ROOT / "eval"):
 import ask as ask_mod
 import recall
 
-from gym_coach.prompts import REFUSAL
+from gym_coach.prompts import REASON_SENTENCES, REFUSAL
 
 EXIT_BELOW = 1
 QUESTION_KEYS = ("id", "kind", "question", "expect", "gold")
 EXPECTS = ("answer", "refuse")
 REFUSAL_SENTENCE = f"{REFUSAL}."
+REASONS = frozenset(REASON_SENTENCES.values())
 
 # ask(question) -> (answer_json, latency_ms)
 Asker = Callable[[str], tuple[dict[str, Any], int]]
@@ -68,15 +74,25 @@ def cited_ids(result: dict[str, Any]) -> list[str]:
     return out
 
 
+def has_text(sentence: Any) -> bool:
+    """At least one letter or digit (the server's ``answer._has_text`` reading; ``_`` is not text)."""
+    return isinstance(sentence, str) and re.search(r"[^\W_]", sentence) is not None
+
+
 def judge(question: dict[str, Any], result: dict[str, Any]) -> tuple[bool, str]:
     """``(passed, why)`` for one answer JSON under the PASS rule."""
     sentences = result.get("answer") or []
-    refused = bool(result.get("refused"))
+    refused = result.get("refused")
+    if refused is not True and refused is not False:
+        return False, f"malformed field refused: {refused!r} (not a boolean)"
     if question["expect"] == "answer":
         if refused:
             return False, "refused where an answer was expected"
         if not sentences:
             return False, "no sentence in the answer"
+        empty = [s.get("sentence") for s in sentences if not has_text(s.get("sentence"))]
+        if empty:
+            return False, f"a sentence with no text: {empty[0]!r}"
         uncited = [s.get("sentence", "") for s in sentences if not s.get("citations")]
         if uncited:
             return False, f"uncited sentence: {uncited[0]!r}"
@@ -84,10 +100,19 @@ def judge(question: dict[str, Any], result: dict[str, Any]) -> tuple[bool, str]:
         if not gold & set(cited_ids(result)):
             return False, "no gold id among the citations"
         return True, "cited, gold id cited"
+    # A refusal is the exact sentence, at most the fixed reason sentences, and nothing cited.
     if not refused:
         return False, "answered where a refusal was expected"
     if not sentences or sentences[0].get("sentence") != REFUSAL_SENTENCE:
         return False, f"refused without the exact sentence {REFUSAL_SENTENCE!r}"
+    cited = [s.get("sentence", "") for s in sentences if s.get("citations")]
+    if cited:
+        return False, f"a refusal carrying a cited sentence: {cited[0]!r}"
+    if result.get("citations"):
+        return False, "a refusal carrying citations"
+    extra = [s.get("sentence") for s in sentences[1:] if s.get("sentence") not in REASONS]
+    if extra:
+        return False, f"a refusal with a sentence beyond the fixed ones: {extra[0]!r}"
     if not result.get("nearest"):
         return False, "refused with no nearest passage"
     return True, "refused with the exact sentence and nearest"
@@ -122,7 +147,12 @@ def _cell(value: Any) -> str:
     return text.replace("|", "\\|") or "—"
 
 
-COLUMNS = ("id", "question", "kind", "expect", "answer (citations inline)", "citation labels",
+def _refused_cell(refused: Any) -> str:
+    """``yes`` / ``no`` for the booleans only (``1`` or ``"false"`` show as what they are)."""
+    return "yes" if refused is True else "no" if refused is False else repr(refused)
+
+
+COLUMNS = ("id","question", "kind", "expect", "answer (citations inline)", "citation labels",
            "refused", "tokens", "latency ms", "result", "why")
 
 
@@ -143,13 +173,14 @@ def report(name: str, rows: Sequence[dict[str, Any]], require: int, cmd: str, da
     for r in rows:
         q, res = r["q"], r["result"] or {}
         labels = "; ".join(c.get("label", c.get("id", "")) for c in res.get("citations") or [])
-        if res.get("refused") and res.get("nearest"):
+        refused = res.get("refused")
+        if refused is True and res.get("nearest"):
             labels = "nearest: " + "; ".join(n.get("label", n.get("id", "")) for n in res["nearest"])
         cells = [
             q["id"], q["question"], q["kind"], q["expect"],
             ask_mod.inline(res) if r["result"] is not None else "",
             labels,
-            "—" if r["result"] is None else ("yes" if res.get("refused") else "no"),
+            "—" if r["result"] is None else _refused_cell(refused),
             "—" if r["result"] is None else tokens(res),
             "—" if r["latency_ms"] is None else r["latency_ms"],
             "PASS" if r["passed"] else "FAIL",
@@ -186,6 +217,7 @@ def make_retrieve(args: argparse.Namespace) -> recall.Retrieve:
 
 def make_asker(args: argparse.Namespace) -> Asker:
     url = ask_mod.resolve_url(args.url)
+    ask_mod.check_region(url, args.region)  # once, before anything is asked
     return lambda question: ask_mod.ask(question, url=url, region=args.region, profile=args.profile)
 
 
@@ -212,32 +244,49 @@ def main(
     except recall.EmptySet as exc:
         print(f"smoke: {exc}", file=sys.stderr)
         return recall.EXIT_EMPTY
+    seen: set[str] = set()
     for q in questions:
+        if q["id"] in seen:
+            p.error(f"{args.questions}: question id {q['id']!r} appears more than once")
+        seen.add(q["id"])
         if q["expect"] not in EXPECTS:
             p.error(f"{args.questions}: question {q['id']}: expect must be answer or refuse")
         if not isinstance(q["gold"], list) or not all(isinstance(g, str) for g in q["gold"]):
             p.error(f"{args.questions}: question {q['id']}: gold must be a list of chunk ids")
     require = len(questions) if args.require_pass is None else args.require_pass
-    if require < 0:
-        p.error("--require-pass must be 0 or more")
+    if not 1 <= require <= len(questions):
+        p.error(f"--require-pass must be from 1 to {len(questions)} (the questions in the set)")
     name, day = recall.set_name(args.questions), today()
 
-    rows = run(questions, asker_factory(args))
+    try:
+        asker = asker_factory(args)
+    except ask_mod.AskError as exc:
+        print(f"smoke: {exc}", file=sys.stderr)
+        return EXIT_BELOW
+    rows = run(questions, asker)
     cmd = shlex.join(["uv", "run", "python", "scripts/smoke.py", *argv])
     lines = report(name, rows, require, cmd, day)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[:6]))
 
-    value = recall_off(questions, retrieve_factory(args))
+    passed = sum(r["passed"] for r in rows)
+    if passed < require:
+        print(f"baseline: not written — passed {passed} of {len(rows)}, below --require-pass "
+              f"{require}; {args.baseline} left as it was")
+        return EXIT_BELOW
+    # The baseline comes only from a run that reached the bar.
+    try:
+        value = recall_off(questions, retrieve_factory(args))
+    except Exception as exc:  # noqa: BLE001 — one line, the report stays, the exit says so
+        print(f"smoke: baseline not written — the retrieve step failed: {exc}", file=sys.stderr)
+        return EXIT_BELOW
     args.baseline.parent.mkdir(parents=True, exist_ok=True)
     args.baseline.write_text(json.dumps(baseline(name, day, value), indent=2) + "\n",
                              encoding="utf-8")
     shown = "null (no question carries a gold id)" if value is None else f"{value:.2f}"
     print(f"baseline: {args.baseline} — recall@5 (set {name}, rerank off) = {shown}")
-
-    passed = sum(r["passed"] for r in rows)
-    return 0 if passed >= require else EXIT_BELOW
+    return 0
 
 
 if __name__ == "__main__":

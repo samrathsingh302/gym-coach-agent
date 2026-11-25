@@ -370,3 +370,191 @@ def test_an_empty_set_exits_3_and_writes_nothing(tmp_path):
     rc = smoke.main(["--questions", str(path), "--out", str(out), "--baseline", str(base)],
                     asker_factory=fake_asker, retrieve_factory=fake_retrieve, today=lambda: DAY)
     assert rc == 3 and not out.exists() and not base.exists()
+
+
+# --- round 2: a refusal is a refusal and nothing else; malformed fields; the run's guards -------
+
+
+def medical_refusal() -> dict:
+    """A real ``[reason:medical]`` refusal through the real validator: PASS for expect refuse."""
+    result = asked(FakeEndpoint([f"{REFUSAL}. [reason:medical] [{P1.id}]"]))
+    assert smoke.judge(q("r", "refuse", []), result)[0] is True
+    return result
+
+
+def test_fail_for_a_refusal_that_also_carries_a_cited_claim():
+    claim = asked(FakeEndpoint([f"Ice and squat through the tear [{P1.id}]."]))
+    # (1) a cited sentence after the refusal, its citation also at the top level (the verifier's repro)
+    mixed = medical_refusal()
+    mixed["answer"] = [mixed["answer"][0], *claim["answer"]]
+    mixed["citations"] = claim["citations"]
+    passed, why = smoke.judge(q("r", "refuse", []), mixed)
+    assert not passed and why.startswith("a refusal carrying a cited sentence")
+    # (2) the refusal sentence itself cited
+    cited_refusal = medical_refusal()
+    cited_refusal["answer"][0]["citations"] = [P1.id]
+    passed, why = smoke.judge(q("r", "refuse", []), cited_refusal)
+    assert not passed and why.startswith("a refusal carrying a cited sentence")
+    # (3) only the top-level citations list carries an id
+    top_level = medical_refusal()
+    top_level["citations"] = claim["citations"]
+    assert smoke.judge(q("r", "refuse", []), top_level) == (False, "a refusal carrying citations")
+    # (4) an uncited sentence that is none of the fixed reason sentences
+    narrated = medical_refusal()
+    narrated["answer"].append({"sentence": "Rest it for a week.", "citations": []})
+    passed, why = smoke.judge(q("r", "refuse", []), narrated)
+    assert not passed and why.startswith("a refusal with a sentence beyond the fixed ones")
+    # ...while each fixed reason sentence, imported from prompts, still passes
+    for fixed in REASON_SENTENCES.values():
+        ok = medical_refusal()
+        ok["answer"][1:] = [{"sentence": fixed, "citations": []}]
+        assert smoke.judge(q("r", "refuse", []), ok)[0] is True, fixed
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1, 0, None, "missing"])
+@pytest.mark.parametrize("expect", ["answer", "refuse"])
+def test_refused_that_is_not_a_boolean_is_a_fail_naming_the_field(value, expect):
+    result = (asked(FakeEndpoint()) if expect == "answer" else medical_refusal())
+    assert smoke.judge(q("a", expect, [S1.id]), result)[0] is True  # well-formed: PASS
+    if value == "missing":
+        del result["refused"]
+    else:
+        result["refused"] = value
+    passed, why = smoke.judge(q("a", expect, [S1.id]), result)
+    assert not passed and why.startswith("malformed field refused"), why
+
+
+@pytest.mark.parametrize("text", ["", "   ", "_ -- .", None])
+def test_fail_for_a_sentence_with_no_text_even_when_it_cites_gold(text):
+    result = asked(FakeEndpoint())
+    result["answer"].append({"sentence": text, "citations": [S1.id]})
+    passed, why = smoke.judge(q("a", "answer", [S1.id]), result)
+    assert not passed and why.startswith("a sentence with no text"), why
+
+
+def counting_asker(calls: list[str]):
+    def factory(args):
+        inner = fake_asker(args)
+
+        def call(question: str):
+            calls.append(question)
+            return inner(question)
+        return call
+    return factory
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "4"])
+def test_require_pass_must_be_1_to_the_set_size_and_nothing_is_asked(tmp_path, bad, capsys):
+    path = write_set(tmp_path, SET)
+    out, base = tmp_path / "o.md", tmp_path / "b.json"
+    calls: list[str] = []
+    with pytest.raises(SystemExit) as exc:
+        smoke.main(["--questions", str(path), "--out", str(out), "--baseline", str(base),
+                    "--require-pass", bad], asker_factory=counting_asker(calls),
+                   retrieve_factory=fake_retrieve, today=lambda: DAY)
+    assert exc.value.code == 2 and "--require-pass must be from 1 to 3" in capsys.readouterr().err
+    assert calls == [] and not out.exists() and not base.exists()
+
+
+def test_duplicate_question_ids_are_refused_before_anything_is_asked(tmp_path, capsys):
+    path = write_set(tmp_path, [SET[0], {**SET[2], "id": "h1"}])
+    out, base = tmp_path / "o.md", tmp_path / "b.json"
+    calls: list[str] = []
+    with pytest.raises(SystemExit) as exc:
+        smoke.main(["--questions", str(path), "--out", str(out), "--baseline", str(base),
+                    "--require-pass", "2"], asker_factory=counting_asker(calls),
+                   retrieve_factory=fake_retrieve, today=lambda: DAY)
+    assert exc.value.code == 2 and "'h1' appears more than once" in capsys.readouterr().err
+    assert calls == [] and not out.exists() and not base.exists()
+
+
+def test_the_baseline_is_written_only_when_the_run_reaches_the_bar(tmp_path, capsys):
+    base = tmp_path / "baseline.json"
+    base.write_text('{"older": "baseline"}\n', encoding="utf-8")
+    before = base.read_bytes()
+    rc, out, _ = run_main(tmp_path)  # 2 of 3 pass, the default bar is 3
+    assert rc == 1 and out.exists() and base.read_bytes() == before
+    said = [line for line in capsys.readouterr().out.splitlines() if line.startswith("baseline:")]
+    assert len(said) == 1 and said[0].startswith("baseline: not written — passed 2 of 3")
+    rc, _, _ = run_main(tmp_path, "--require-pass", "2")
+    assert rc == 0 and json.loads(base.read_text(encoding="utf-8"))["set"] == "questions-x"
+
+
+def test_a_baseline_step_that_raises_keeps_the_report_and_exits_1_in_one_line(tmp_path, capsys):
+    def broken_retrieve(_args):
+        def call(_event):
+            raise RuntimeError("retrieve Lambda timed out")
+        return call
+
+    path = write_set(tmp_path, SET)
+    out, base = tmp_path / "smoke-x.md", tmp_path / "baseline.json"
+    rc = smoke.main(["--questions", str(path), "--out", str(out), "--baseline", str(base),
+                     "--require-pass", "2"], asker_factory=fake_asker,
+                    retrieve_factory=broken_retrieve, today=lambda: DAY)
+    err = capsys.readouterr().err
+    assert rc == 1 and out.exists() and not base.exists()
+    assert "passed 2 of 3 (required 2): PASS" in out.read_text(encoding="utf-8")
+    assert err.strip().count("\n") == 0 and "retrieve Lambda timed out" in err
+    assert "Traceback" not in err
+
+
+@pytest.fixture
+def no_aws_profiles(tmp_path, monkeypatch):
+    """A synthetic AWS home: empty config and credentials files, no key env, no metadata service."""
+    config, creds = tmp_path / "aws-config", tmp_path / "aws-credentials"
+    config.write_text("[profile empty-6a]\nregion = eu-west-2\n", encoding="utf-8")
+    creds.write_text("", encoding="utf-8")
+    for var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE",
+                "AWS_DEFAULT_PROFILE", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE",
+                "AWS_ROLE_ARN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+
+@pytest.mark.parametrize("profile, says", [
+    ("no-such-6a", "ask: profile 'no-such-6a': "),
+    ("empty-6a", "ask: profile 'empty-6a' has no credentials"),
+])
+def test_a_missing_profile_or_credentials_is_one_ask_line_and_exit_1(no_aws_profiles, capsys,
+                                                                       profile, says):
+    endpoint = FakeEndpoint()
+    rc = ask.main(["--question", "q", "--url", URL, "--profile", profile, "--region", "eu-west-2"],
+                  transport=endpoint)
+    err = capsys.readouterr().err
+    assert rc == 1 and err.startswith(says) and err.strip().count("\n") == 0, err
+    assert "Traceback" not in err and endpoint.requests == []
+
+
+def test_a_region_that_differs_from_the_function_url_is_refused(tmp_path, capsys):
+    endpoint = FakeEndpoint()
+    with pytest.raises(ask.AskError, match="us-east-1.*eu-west-2"):
+        ask.ask("q", url=URL, region="us-east-1", credentials=CREDS, transport=endpoint)
+    rc = ask.main(["--question", "q", "--url", URL, "--region", "us-east-1"], transport=endpoint,
+                  credentials=CREDS)
+    err = capsys.readouterr().err
+    assert rc == 1 and err.startswith("ask: --region us-east-1 differs") and "eu-west-2" in err
+    assert err.strip().count("\n") == 0 and endpoint.requests == []
+    # The smoke refuses it once, before any question is asked or any report written.
+    path = write_set(tmp_path, SET)
+    out = tmp_path / "o.md"
+    rc = smoke.main(["--questions", str(path), "--out", str(out), "--baseline",
+                     str(tmp_path / "b.json"), "--url", URL, "--region", "us-east-1"],
+                    retrieve_factory=fake_retrieve, today=lambda: DAY)
+    assert rc == 1 and not out.exists() and "differs" in capsys.readouterr().err
+
+
+def test_a_host_that_is_not_a_function_url_keeps_region_as_given():
+    endpoint = FakeEndpoint()
+    other = "https://coach.example.test/ask"
+    ask.ask("q", url=other, region="us-east-1", credentials=CREDS, transport=endpoint)
+    auth = {k.lower(): v for k, v in endpoint.requests[0]["headers"].items()}["authorization"]
+    m = AUTH_RE.fullmatch(auth)
+    assert m and (m["region"], m["service"]) == ("us-east-1", "lambda")
+    # and the function URL with its own region signs as before
+    same = FakeEndpoint()
+    ask.ask("q", url=URL, region="eu-west-2", credentials=CREDS, transport=same)
+    assert "/eu-west-2/lambda/" in {k.lower(): v for k, v in same.requests[0]["headers"].items()}[
+        "authorization"]

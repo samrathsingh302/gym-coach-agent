@@ -7,7 +7,9 @@
 The function URL uses ``AWS_IAM`` auth (Q4 default), so every request is signed with SigV4 for
 service ``lambda`` through botocore's own signer, with the credentials of the profile read at call
 time (nothing is cached, nothing is printed). The URL is ``--url``, else ``GC_URL``, else read from
-``terraform -chdir=infra output -json`` when Terraform and its state are present.
+``terraform -chdir=infra output -json`` when Terraform and its state are present. A function URL
+host names its region; a ``--region`` that differs is refused. A missing profile or missing
+credentials is one ``ask: …`` line and exit 1.
 
 The body is the API's JSON contract (``gym_coach.api.parse_request``):
 ``{question, kind?, since?, until?, exercise?, rerank}``. The reply is the answer JSON; ``--json``
@@ -29,6 +31,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE = "lambda"
@@ -65,11 +68,28 @@ def request_body(
 def profile_credentials(profile: str) -> Any:
     """Frozen credentials of ``profile``, read now (never cached, never printed)."""
     import boto3
+    from botocore.exceptions import BotoCoreError
 
-    creds = boto3.Session(profile_name=profile).get_credentials()
+    try:
+        creds = boto3.Session(profile_name=profile).get_credentials()
+    except BotoCoreError as exc:  # ProfileNotFound and kin: one line, no traceback
+        raise AskError(f"profile {profile!r}: {exc}") from exc
     if creds is None:
         raise AskError(f"profile {profile!r} has no credentials (~/.aws/credentials)")
     return creds.get_frozen_credentials()
+
+
+FUNCTION_URL_HOST = re.compile(r"[a-z0-9]+\.lambda-url\.(?P<region>[a-z0-9-]+)\.on\.aws")
+
+
+def check_region(url: str, region: str) -> None:
+    """A Lambda function URL (``<id>.lambda-url.<region>.on.aws``) is signed for its own region:
+    a ``region`` that differs is refused (a signature for the wrong region can only fail). Other
+    hosts keep ``region`` as given."""
+    m = FUNCTION_URL_HOST.fullmatch((urlsplit(url).hostname or "").lower())
+    if m and m["region"] != region:
+        raise AskError(f"--region {region} differs from the function URL's region "
+                       f"{m['region']} ({url}); pass --region {m['region']}")
 
 
 def sign(url: str, body: bytes, credentials: Any, region: str) -> dict[str, str]:
@@ -111,6 +131,7 @@ def ask(
 ) -> tuple[dict[str, Any], int]:
     """``(answer_json, latency_ms)`` for one signed request; ``AskError`` on anything but 200 JSON.
     ``credentials`` defaults to the profile's, read at call time."""
+    check_region(url, region)
     if credentials is None:
         credentials = profile_credentials(profile)
     body = json.dumps(request_body(question, kind, since, until, exercise, rerank)).encode("utf-8")
