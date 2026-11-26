@@ -55,17 +55,20 @@ resource "aws_lambda_function" "retrieve" {
   depends_on = [aws_cloudwatch_log_group.fn]
 }
 
+# No reserved concurrency: the account's limit is 10 concurrent executions and Lambda keeps 10
+# unreserved, so reserving any is refused ("decreases account's UnreservedConcurrentExecution
+# below its minimum value of [10]", job ticket 3's first apply, 26/11/2026). The account limit of
+# 10 is itself the cap on what a stranger or a loop could spend.
 resource "aws_lambda_function" "answer" {
-  function_name                  = local.functions.answer
-  role                           = aws_iam_role.fn["answer"].arn
-  handler                        = "gym_coach.api.handler"
-  runtime                        = "python3.13"
-  architectures                  = ["arm64"]
-  filename                       = "${local.build_dir}/answer.zip"
-  source_code_hash               = filebase64sha256("${local.build_dir}/answer.zip")
-  timeout                        = 60
-  memory_size                    = 512
-  reserved_concurrent_executions = 5
+  function_name    = local.functions.answer
+  role             = aws_iam_role.fn["answer"].arn
+  handler          = "gym_coach.api.handler"
+  runtime          = "python3.13"
+  architectures    = ["arm64"]
+  filename         = "${local.build_dir}/answer.zip"
+  source_code_hash = filebase64sha256("${local.build_dir}/answer.zip")
+  timeout          = 60
+  memory_size      = 512
 
   environment {
     variables = {
