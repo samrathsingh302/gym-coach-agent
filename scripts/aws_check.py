@@ -1,6 +1,6 @@
 """Prove the AWS account before any resource exists (plan tickets 2a / 2).
 
-    uv run python scripts/aws_check.py --profile gym-coach --region eu-west-2 \
+    uv run python scripts/aws_check.py --profile gym-coach --region eu-north-1 \
         --expect-account 516296208288 [--credits-usd <n>] [--write-vars] [--create-state-bucket] [--json]
 
 Checks, in order; a REFUSED line stops the run before anything else is called (exit 3):
