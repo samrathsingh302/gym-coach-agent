@@ -28,7 +28,7 @@ TODAY = date(2026, 11, 25)
 BUCKET = f"gym-coach-tfstate-{ACCOUNT}"
 HAIKU_ID = "eu.vendor.claude-haiku-5-5-fixture-v1:0"  # fixture strings, not real ids
 TITAN_ID = "vendor.titan-embed-text-v2:fixture"
-BASE = ["--profile", "gym-coach", "--region", "eu-west-2", "--expect-account", ACCOUNT]
+BASE = ["--profile", "gym-coach", "--region", "eu-north-1", "--expect-account", ACCOUNT]
 
 
 def _load():
@@ -69,7 +69,7 @@ class FakeSession:
         core = botocore.session.Session()
         core.register_component("data_loader", _LOADER)
         self._boto = boto3.Session(aws_access_key_id=FAKE_KEY_ID,
-                                   aws_secret_access_key="fake-secret", region_name="eu-west-2",
+                                   aws_secret_access_key="fake-secret", region_name="eu-north-1",
                                    botocore_session=core)
         # boto3 appends its own data path to the loader on every Session; keep each path once
         _LOADER.search_paths[:] = list(dict.fromkeys(_LOADER.search_paths))
@@ -77,7 +77,7 @@ class FakeSession:
         self.clients: dict[str, object] = {}
         self.stubs: dict[str, Stubber] = {}
 
-    def stub(self, name: str, region: str = "eu-west-2") -> Stubber:
+    def stub(self, name: str, region: str = "eu-north-1") -> Stubber:
         client = self._boto.client(name, region_name=region)
         self.clients[name] = client
         self.stubs[name] = Stubber(client)
@@ -103,10 +103,6 @@ def _identity(sess: FakeSession, account: str = ACCOUNT, arn: str = USER_ARN) ->
     )
 
 
-CE_PARAMS = {"TimePeriod": {"Start": "2026-11-01", "End": "2026-11-26"}, "Granularity": "MONTHLY",
-             "Metrics": ["UnblendedCost"]}
-
-
 def _plan_state(amount, unit: str = "USD") -> dict:
     state = {"accountId": ACCOUNT, "accountPlanType": "FREE", "accountPlanStatus": "ACTIVE"}
     if amount is not None:
@@ -115,17 +111,7 @@ def _plan_state(amount, unit: str = "USD") -> dict:
 
 
 def _credits(sess: FakeSession, amount: float | None = 120.0, unit: str = "USD",
-             ce_error: str | None = None, freetier_error: str | None = None) -> None:
-    ce = sess.stub("ce", "us-east-1")
-    if ce_error:
-        ce.add_client_error("get_cost_and_usage", service_error_code=ce_error,
-                            http_status_code=400, expected_params=CE_PARAMS)
-    else:
-        ce.add_response(
-            "get_cost_and_usage",
-            {"ResultsByTime": [{"Total": {"UnblendedCost": {"Amount": "0.42", "Unit": "USD"}}}]},
-            CE_PARAMS,
-        )
+             freetier_error: str | None = None) -> None:
     ft = sess.stub("freetier", "us-east-1")
     if freetier_error:
         ft.add_client_error("get_account_plan_state", service_error_code=freetier_error,
@@ -137,9 +123,9 @@ def _credits(sess: FakeSession, amount: float | None = 120.0, unit: str = "USD",
 def _profile(pid: str, name: str, status: str = "ACTIVE") -> dict:
     return {
         "inferenceProfileName": name,
-        "inferenceProfileArn": f"arn:aws:bedrock:eu-west-2:{ACCOUNT}:inference-profile/{pid}",
+        "inferenceProfileArn": f"arn:aws:bedrock:eu-north-1:{ACCOUNT}:inference-profile/{pid}",
         "inferenceProfileId": pid,
-        "models": [{"modelArn": "arn:aws:bedrock:eu-west-2::foundation-model/fixture"}],
+        "models": [{"modelArn": "arn:aws:bedrock:eu-north-1::foundation-model/fixture"}],
         "status": status,
         "type": "SYSTEM_DEFINED",
     }
@@ -152,7 +138,7 @@ OTHERS = [
     _profile("eu.vendor.claude-haiku-4-5-fixture-v1:0", "EU Claude Haiku 4.5"),
 ]
 TITAN = {
-    "modelArn": f"arn:aws:bedrock:eu-west-2::foundation-model/{TITAN_ID}",
+    "modelArn": f"arn:aws:bedrock:eu-north-1::foundation-model/{TITAN_ID}",
     "modelId": TITAN_ID,
     "modelName": "Titan Text Embeddings V2",
     "inferenceTypesSupported": ["ON_DEMAND"],
@@ -250,8 +236,28 @@ def test_every_check_holds_exit_0_and_prints_what_it_read(capsys):
     assert "s3vectors: ok (0 vector buckets)" in out
     assert f"tfstate bucket: ok ({BUCKET} exists" in out
     assert "credits: USD 120.00 remaining (source: API freetier GetAccountPlanState" in out
-    assert "spend month-to-date: USD 0.42" in out
     assert out.rstrip().endswith("RESULT: PASS")
+    sess.done()
+
+
+@pytest.mark.parametrize("extra", [[], ["--write-vars", "--create-state-bucket", "--json"]])
+def test_the_run_creates_no_cost_explorer_client(capsys, extra):
+    # his answer under ledger 1091 (25/11/2026): "Drop the call" - a Cost Explorer request can
+    # bill per call (SPEC section 6), so no run asks for a ``ce`` client at all
+    sess = _all_ok()
+    asked: list[str] = []
+    real_client = sess.client
+
+    def recording(name, region_name=None):
+        asked.append(name)
+        return real_client(name, region_name=region_name)
+
+    sess.client = recording
+    assert _run(sess, *extra) == 0
+    assert "ce" not in asked
+    assert asked == ["sts", "freetier", "bedrock", "s3vectors", "s3"]
+    out = capsys.readouterr().out
+    assert "spend" not in out.lower() and "cost explorer" not in out.lower()
     sess.done()
 
 
@@ -337,7 +343,7 @@ def test_below_the_50_dollar_floor_exits_3_with_the_spec_sentence(capsys, api, t
 
 
 def test_s3vectors_client_missing_is_a_named_fail(capsys):
-    sess = FakeSession(services=["sts", "ce", "freetier", "bedrock", "s3"])
+    sess = FakeSession(services=["sts", "freetier", "bedrock", "s3"])
     _identity(sess)
     _credits(sess)
     _bedrock(sess)
@@ -357,7 +363,7 @@ def test_write_vars_writes_the_expected_hcl_from_what_it_read(capsys):
     assert "# command: uv run python scripts/aws_check.py " + " ".join([*BASE, "--write-vars"]) in text
     assert "# date: 25/11/2026" in text
     assert _defaults(text) == {
-        "region": "eu-west-2",
+        "region": "eu-north-1",
         "account_id": ACCOUNT,
         "project": "gym-coach",
         "min_similarity": 0.35,
@@ -387,7 +393,7 @@ def test_committed_variables_tf_is_the_renderers_output_with_no_model_defaults()
     reading = aws_check.Reading(values["region"], values["account_id"],
                                 values["answer_model_id"], values["embed_model_id"])
     assert aws_check.render_variables(reading, command, day) == text
-    assert values["region"] == "eu-west-2" and values["account_id"] == ACCOUNT
+    assert values["region"] == "eu-north-1" and values["account_id"] == ACCOUNT
     assert values["project"] == "gym-coach" and values["min_similarity"] == 0.35
     if values["answer_model_id"] is None or values["embed_model_id"] is None:
         # the offline 2a file: no model id is typed; the description names who fills it
@@ -409,7 +415,7 @@ def test_state_bucket_created_with_location_versioning_and_public_access_block(c
                         expected_params={"Bucket": BUCKET, "ExpectedBucketOwner": ACCOUNT})
     st.add_response("create_bucket", {"Location": f"/{BUCKET}"},
                     {"Bucket": BUCKET,
-                     "CreateBucketConfiguration": {"LocationConstraint": "eu-west-2"}})
+                     "CreateBucketConfiguration": {"LocationConstraint": "eu-north-1"}})
     # round 2: the public-access block is put BEFORE versioning (Stubber enforces the order)
     st.add_response("put_public_access_block", {},
                     {"Bucket": BUCKET, "ExpectedBucketOwner": ACCOUNT,
@@ -420,7 +426,7 @@ def test_state_bucket_created_with_location_versioning_and_public_access_block(c
                     {"Bucket": BUCKET, "VersioningConfiguration": {"Status": "Enabled"},
                      "ExpectedBucketOwner": ACCOUNT})
     assert _run(sess, "--create-state-bucket") == 0
-    assert (f"tfstate bucket: ok ({BUCKET} created in eu-west-2: versioning on, public access "
+    assert (f"tfstate bucket: ok ({BUCKET} created in eu-north-1: versioning on, public access "
             "blocked)") in capsys.readouterr().out
     sess.done()
 
@@ -463,7 +469,7 @@ def test_backend_tf_is_the_s3_backend_on_the_checkers_bucket():
     assert attrs == {
         "bucket": json.dumps(aws_check.state_bucket_name(ACCOUNT)),
         "key": '"b1/terraform.tfstate"',
-        "region": '"eu-west-2"',
+        "region": '"eu-north-1"',
         "use_lockfile": "true",
     }
 
@@ -518,10 +524,6 @@ def test_a_string_api_amount_is_unknown_and_refused(capsys):
     # Stubber's validator refuses a string for a double, so a plain fake answers instead.
     sess = FakeSession()
     _identity(sess)
-    sess.stub("ce", "us-east-1").add_response(
-        "get_cost_and_usage",
-        {"ResultsByTime": [{"Total": {"UnblendedCost": {"Amount": "0.42", "Unit": "USD"}}}]},
-        CE_PARAMS)
     sess.clients["freetier"] = Answers(get_account_plan_state=_plan_state("120"))
     assert _run(sess) == 3
     out = capsys.readouterr().out
@@ -605,21 +607,6 @@ def test_a_missing_profile_is_a_named_refusal(capsys):
     assert "account: FAIL - profile gym-coach ProfileNotFound - the account is unproven" in out
 
 
-def test_a_cost_explorer_error_is_a_named_fail(capsys):
-    sess = FakeSession()
-    _identity(sess)
-    _credits(sess, ce_error="AccessDeniedException")
-    _bedrock(sess)
-    _vectors(sess)
-    _bucket_exists(sess)
-    assert _run(sess, "--write-vars") == 1
-    out = capsys.readouterr().out
-    assert "spend month-to-date: FAIL - get_cost_and_usage AccessDeniedException" in out
-    assert "RESULT: FAIL (spend month-to-date)" in out
-    assert not aws_check.VARS_PATH.exists()
-    sess.done()
-
-
 def test_freetier_access_denied_is_unknown_console(capsys):
     sess = FakeSession()
     _identity(sess)
@@ -695,7 +682,7 @@ def _fresh_bucket(sess: FakeSession) -> Stubber:
                         expected_params=OWNED)
     st.add_response("create_bucket", {"Location": f"/{BUCKET}"},
                     {"Bucket": BUCKET,
-                     "CreateBucketConfiguration": {"LocationConstraint": "eu-west-2"}})
+                     "CreateBucketConfiguration": {"LocationConstraint": "eu-north-1"}})
     return st
 
 
