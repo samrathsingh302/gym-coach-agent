@@ -47,7 +47,7 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "create_connection", refuse)
 
 
-URL = "https://abc123example.lambda-url.eu-west-2.on.aws/"
+URL = "https://abc123example.lambda-url.eu-north-1.on.aws/"
 CREDS = Credentials("AKIDEXAMPLE6A", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
 DAY = "2026-11-25"
 
@@ -117,17 +117,17 @@ def test_the_request_is_sigv4_signed_for_lambda_in_eu_west_2():
     headers = {k.lower(): v for k, v in req["headers"].items()}
     m = AUTH_RE.fullmatch(headers["authorization"])
     assert m, headers["authorization"]
-    assert (m["akid"], m["region"], m["service"]) == ("AKIDEXAMPLE6A", "eu-west-2", "lambda")
+    assert (m["akid"], m["region"], m["service"]) == ("AKIDEXAMPLE6A", "eu-north-1", "lambda")
     signed = m["signed"].split(";")
     assert {"host", "x-amz-date", "content-type"} <= set(signed)
     assert headers["x-amz-date"].startswith(m["day"])
     # The signature is a valid SigV4 over THIS body: recomputed independently, and a changed body
     # would not match it.
     expected = sigv4_signature(CREDS.secret_key, "POST", URL, req["headers"], req["body"], signed,
-                               headers["x-amz-date"], "eu-west-2", "lambda")
+                               headers["x-amz-date"], "eu-north-1", "lambda")
     assert m["sig"] == expected
     tampered = sigv4_signature(CREDS.secret_key, "POST", URL, req["headers"], req["body"] + b" ",
-                               signed, headers["x-amz-date"], "eu-west-2", "lambda")
+                               signed, headers["x-amz-date"], "eu-north-1", "lambda")
     assert m["sig"] != tampered
     assert CREDS.secret_key not in json.dumps(req["headers"])
 
@@ -170,8 +170,45 @@ def test_a_non_200_reply_is_an_ask_error_and_main_exits_1(capsys):
     assert rc == 1 and "HTTP 403" in capsys.readouterr().err
 
 
+def test_the_terraform_read_uses_the_signing_profile(tmp_path, monkeypatch):
+    """Job ticket 6: the state is in an S3 backend, so ``terraform output`` needs the profile's
+    credentials; without AWS_PROFILE it found none and the URL could not be read."""
+    calls = []
+
+    class Proc:
+        returncode, stdout = 0, json.dumps({"function_url": {"value": URL}})
+
+    def fake_run(cmd, **kw):
+        calls.append(kw.get("env"))
+        return Proc()
+
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.setattr(ask.subprocess, "run", fake_run)
+    assert ask.terraform_url(tmp_path, profile="gym-coach") == URL
+    assert calls[-1]["AWS_PROFILE"] == "gym-coach"
+    assert ask.terraform_url(tmp_path) == URL and calls[-1] is None  # no profile: env inherited
+
+
+def test_the_endpoint_region_defaults_to_eu_north_1(tmp_path, monkeypatch):
+    """Re-plan 26/11/2026: B1 runs in eu-north-1; the client and the smoke default to it (the
+    smoke's own default, not recall.py's)."""
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    p = ask.argparse.ArgumentParser()
+    ask.add_endpoint_args(p)
+    assert p.parse_args([]).region == "eu-north-1"
+    seen = {}
+
+    def factory(args):
+        seen["region"] = args.region
+        raise ask.AskError("stop here")
+
+    rc = smoke.main(["--questions", str(write_set(tmp_path, SET)), "--out",
+                     str(tmp_path / "o.md")], asker_factory=factory)
+    assert rc == 1 and seen["region"] == "eu-north-1"
+
+
 def test_the_url_is_the_flag_then_gc_url_then_terraform_output():
-    tf = lambda: "https://from-terraform.lambda-url.eu-west-2.on.aws/"
+    tf = lambda: "https://from-terraform.lambda-url.eu-north-1.on.aws/"
     assert ask.resolve_url(URL, {"GC_URL": "https://env/"}, tf) == URL
     assert ask.resolve_url(None, {"GC_URL": "https://env/"}, tf) == "https://env/"
     assert ask.resolve_url(None, {}, tf) == tf()
@@ -502,7 +539,7 @@ def test_a_baseline_step_that_raises_keeps_the_report_and_exits_1_in_one_line(tm
 def no_aws_profiles(tmp_path, monkeypatch):
     """A synthetic AWS home: empty config and credentials files, no key env, no metadata service."""
     config, creds = tmp_path / "aws-config", tmp_path / "aws-credentials"
-    config.write_text("[profile empty-6a]\nregion = eu-west-2\n", encoding="utf-8")
+    config.write_text("[profile empty-6a]\nregion = eu-north-1\n", encoding="utf-8")
     creds.write_text("", encoding="utf-8")
     for var in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE",
                 "AWS_DEFAULT_PROFILE", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
@@ -521,7 +558,7 @@ def no_aws_profiles(tmp_path, monkeypatch):
 def test_a_missing_profile_or_credentials_is_one_ask_line_and_exit_1(no_aws_profiles, capsys,
                                                                        profile, says):
     endpoint = FakeEndpoint()
-    rc = ask.main(["--question", "q", "--url", URL, "--profile", profile, "--region", "eu-west-2"],
+    rc = ask.main(["--question", "q", "--url", URL, "--profile", profile, "--region", "eu-north-1"],
                   transport=endpoint)
     err = capsys.readouterr().err
     assert rc == 1 and err.startswith(says) and err.strip().count("\n") == 0, err
@@ -530,12 +567,12 @@ def test_a_missing_profile_or_credentials_is_one_ask_line_and_exit_1(no_aws_prof
 
 def test_a_region_that_differs_from_the_function_url_is_refused(tmp_path, capsys):
     endpoint = FakeEndpoint()
-    with pytest.raises(ask.AskError, match="us-east-1.*eu-west-2"):
+    with pytest.raises(ask.AskError, match="us-east-1.*eu-north-1"):
         ask.ask("q", url=URL, region="us-east-1", credentials=CREDS, transport=endpoint)
     rc = ask.main(["--question", "q", "--url", URL, "--region", "us-east-1"], transport=endpoint,
                   credentials=CREDS)
     err = capsys.readouterr().err
-    assert rc == 1 and err.startswith("ask: --region us-east-1 differs") and "eu-west-2" in err
+    assert rc == 1 and err.startswith("ask: --region us-east-1 differs") and "eu-north-1" in err
     assert err.strip().count("\n") == 0 and endpoint.requests == []
     # The smoke refuses it once, before any question is asked or any report written.
     path = write_set(tmp_path, SET)
@@ -555,8 +592,8 @@ def test_a_host_that_is_not_a_function_url_keeps_region_as_given():
     assert m and (m["region"], m["service"]) == ("us-east-1", "lambda")
     # and the function URL with its own region signs as before
     same = FakeEndpoint()
-    ask.ask("q", url=URL, region="eu-west-2", credentials=CREDS, transport=same)
-    assert "/eu-west-2/lambda/" in {k.lower(): v for k, v in same.requests[0]["headers"].items()}[
+    ask.ask("q", url=URL, region="eu-north-1", credentials=CREDS, transport=same)
+    assert "/eu-north-1/lambda/" in {k.lower(): v for k, v in same.requests[0]["headers"].items()}[
         "authorization"]
 
 
