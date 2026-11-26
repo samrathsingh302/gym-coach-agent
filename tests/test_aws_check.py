@@ -103,10 +103,6 @@ def _identity(sess: FakeSession, account: str = ACCOUNT, arn: str = USER_ARN) ->
     )
 
 
-CE_PARAMS = {"TimePeriod": {"Start": "2026-11-01", "End": "2026-11-26"}, "Granularity": "MONTHLY",
-             "Metrics": ["UnblendedCost"]}
-
-
 def _plan_state(amount, unit: str = "USD") -> dict:
     state = {"accountId": ACCOUNT, "accountPlanType": "FREE", "accountPlanStatus": "ACTIVE"}
     if amount is not None:
@@ -115,17 +111,7 @@ def _plan_state(amount, unit: str = "USD") -> dict:
 
 
 def _credits(sess: FakeSession, amount: float | None = 120.0, unit: str = "USD",
-             ce_error: str | None = None, freetier_error: str | None = None) -> None:
-    ce = sess.stub("ce", "us-east-1")
-    if ce_error:
-        ce.add_client_error("get_cost_and_usage", service_error_code=ce_error,
-                            http_status_code=400, expected_params=CE_PARAMS)
-    else:
-        ce.add_response(
-            "get_cost_and_usage",
-            {"ResultsByTime": [{"Total": {"UnblendedCost": {"Amount": "0.42", "Unit": "USD"}}}]},
-            CE_PARAMS,
-        )
+             freetier_error: str | None = None) -> None:
     ft = sess.stub("freetier", "us-east-1")
     if freetier_error:
         ft.add_client_error("get_account_plan_state", service_error_code=freetier_error,
@@ -250,8 +236,28 @@ def test_every_check_holds_exit_0_and_prints_what_it_read(capsys):
     assert "s3vectors: ok (0 vector buckets)" in out
     assert f"tfstate bucket: ok ({BUCKET} exists" in out
     assert "credits: USD 120.00 remaining (source: API freetier GetAccountPlanState" in out
-    assert "spend month-to-date: USD 0.42" in out
     assert out.rstrip().endswith("RESULT: PASS")
+    sess.done()
+
+
+@pytest.mark.parametrize("extra", [[], ["--write-vars", "--create-state-bucket", "--json"]])
+def test_the_run_creates_no_cost_explorer_client(capsys, extra):
+    # his answer under ledger 1091 (25/11/2026): "Drop the call" - a Cost Explorer request can
+    # bill per call (SPEC section 6), so no run asks for a ``ce`` client at all
+    sess = _all_ok()
+    asked: list[str] = []
+    real_client = sess.client
+
+    def recording(name, region_name=None):
+        asked.append(name)
+        return real_client(name, region_name=region_name)
+
+    sess.client = recording
+    assert _run(sess, *extra) == 0
+    assert "ce" not in asked
+    assert asked == ["sts", "freetier", "bedrock", "s3vectors", "s3"]
+    out = capsys.readouterr().out
+    assert "spend" not in out.lower() and "cost explorer" not in out.lower()
     sess.done()
 
 
@@ -337,7 +343,7 @@ def test_below_the_50_dollar_floor_exits_3_with_the_spec_sentence(capsys, api, t
 
 
 def test_s3vectors_client_missing_is_a_named_fail(capsys):
-    sess = FakeSession(services=["sts", "ce", "freetier", "bedrock", "s3"])
+    sess = FakeSession(services=["sts", "freetier", "bedrock", "s3"])
     _identity(sess)
     _credits(sess)
     _bedrock(sess)
@@ -518,10 +524,6 @@ def test_a_string_api_amount_is_unknown_and_refused(capsys):
     # Stubber's validator refuses a string for a double, so a plain fake answers instead.
     sess = FakeSession()
     _identity(sess)
-    sess.stub("ce", "us-east-1").add_response(
-        "get_cost_and_usage",
-        {"ResultsByTime": [{"Total": {"UnblendedCost": {"Amount": "0.42", "Unit": "USD"}}}]},
-        CE_PARAMS)
     sess.clients["freetier"] = Answers(get_account_plan_state=_plan_state("120"))
     assert _run(sess) == 3
     out = capsys.readouterr().out
@@ -603,21 +605,6 @@ def test_a_missing_profile_is_a_named_refusal(capsys):
     assert aws_check.main(BASE, today=TODAY) == 3
     out = capsys.readouterr().out
     assert "account: FAIL - profile gym-coach ProfileNotFound - the account is unproven" in out
-
-
-def test_a_cost_explorer_error_is_a_named_fail(capsys):
-    sess = FakeSession()
-    _identity(sess)
-    _credits(sess, ce_error="AccessDeniedException")
-    _bedrock(sess)
-    _vectors(sess)
-    _bucket_exists(sess)
-    assert _run(sess, "--write-vars") == 1
-    out = capsys.readouterr().out
-    assert "spend month-to-date: FAIL - get_cost_and_usage AccessDeniedException" in out
-    assert "RESULT: FAIL (spend month-to-date)" in out
-    assert not aws_check.VARS_PATH.exists()
-    sess.done()
 
 
 def test_freetier_access_denied_is_unknown_console(capsys):

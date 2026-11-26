@@ -5,8 +5,9 @@
 
 Checks, in order; a REFUSED line stops the run before anything else is called (exit 3):
   1. STS identity is the expected account and is not root.
-  2. Credits: the month-to-date spend (Cost Explorer) and the Free-plan remaining credit
-     (Free Tier ``GetAccountPlanState``). When the API gives no balance it prints
+  2. Credits: the Free-plan remaining credit (Free Tier ``GetAccountPlanState``) and nothing from
+     Cost Explorer - a Cost Explorer request can bill per call (SPEC section 6; his answer under
+     ledger item 1091, 25/11/2026: "Drop the call"). When the API gives no balance it prints
      ``credits: UNKNOWN (console)`` and requires ``--credits-usd`` typed from ledger item 1091;
      a balance the API did return always decides over a typed one. A figure counts only as a
      finite number >= 0; anything less than USD 50, or unusable, is refused (SPEC section 6).
@@ -30,7 +31,7 @@ import math
 import re
 import sys
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,7 @@ CREDIT_FLOOR_USD = 50.0
 SPEC_FLOOR_SENTENCE = 'SPEC section 6: "Stop and ask if credits fall below $50."'
 PROJECT = "gym-coach"
 MIN_SIMILARITY = 0.35
-# Cost Explorer and the Free Tier API are account-level services served from us-east-1.
+# The Free Tier API is an account-level service served from us-east-1.
 BILLING_REGION = "us-east-1"
 
 # Matchers over normalised names and ids (lower case, every non-alphanumeric run -> "-"), built
@@ -153,21 +154,6 @@ def usd(amount: float) -> str:
     """Two decimals, or the real figure when two decimals would misstate it (49.999, not 50.00)."""
     two = f"{amount:.2f}"
     return two if float(two) == amount else f"{amount:.15g}"
-
-
-def month_to_date_spend(ce: Any, today: date) -> tuple[float | None, str]:
-    """``(spend, detail)``; ``spend`` is ``None`` when Cost Explorer errs - a named FAIL."""
-    start, end = today.replace(day=1), today + timedelta(days=1)
-    try:
-        resp = ce.get_cost_and_usage(
-            TimePeriod={"Start": start.isoformat(), "End": end.isoformat()},
-            Granularity="MONTHLY",
-            Metrics=["UnblendedCost"],
-        )
-        total = sum(float(r["Total"]["UnblendedCost"]["Amount"]) for r in resp["ResultsByTime"])
-    except Exception as exc:  # noqa: BLE001 - named FAIL, never a traceback
-        return None, f"get_cost_and_usage {_error_code(exc)}"
-    return total, f"USD {total:.2f} (Cost Explorer UnblendedCost {start}..{end})"
 
 
 def remaining_credits(freetier: Any) -> tuple[float | None, str]:
@@ -391,11 +377,6 @@ def check(args: argparse.Namespace, session: Any, today: date, argv: list[str]) 
     rep.line("account", True, f"{account} ({arn})")
 
     failed: list[str] = []
-    spend, spend_detail = month_to_date_spend(session.client("ce", region_name=BILLING_REGION), today)
-    rep.data["spend_mtd_usd"] = spend
-    rep.line("spend month-to-date", None if spend is not None else False, spend_detail)
-    if spend is None:
-        failed.append("spend month-to-date")
     credits, source = remaining_credits(session.client("freetier", region_name=BILLING_REGION))
     if credits is None:
         if args.credits_usd is None:
