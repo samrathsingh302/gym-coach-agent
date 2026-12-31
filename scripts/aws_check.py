@@ -49,8 +49,8 @@ BILLING_REGION = "us-east-1"
 # Matchers over normalised names and ids (lower case, every non-alphanumeric run -> "-"), built
 # from the plan's own model names. They pick an id out of what the account lists; no model id is
 # ever written from them.
-ANSWER_MODEL = "Claude Haiku 5.5 (EU geo inference profile)"
-ANSWER_RE = re.compile(r"claude-(?:haiku-5-5|5-5-haiku)(?:-|$)")
+ANSWER_MODEL = "Claude Haiku 4.5 (EU geo inference profile)"
+ANSWER_RE = re.compile(r"claude-(?:haiku-4-5|4-5-haiku)(?:-|$)")
 ANSWER_GEO_PREFIX = "eu."
 EMBED_MODEL = "Titan Text Embeddings V2 (in-region, on demand)"
 EMBED_RE = re.compile(r"titan-(?:text-embeddings|embed-text)-v2(?:-|$)")
