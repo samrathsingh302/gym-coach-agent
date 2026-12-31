@@ -1,6 +1,6 @@
-"""Build the three Lambda zips, deterministically (plan ticket 3 (b); built and proved by ticket 3a).
+"""Build the four Lambda zips, deterministically (plan ticket 3 (b); built and proved by ticket 3a).
 
-``build/<fn>.zip`` for ``ingest``, ``retrieve`` and ``answer``: each holds ``gym_coach/`` from
+``build/<fn>.zip`` for ``ingest``, ``retrieve``, ``answer`` and ``public``: each holds ``gym_coach/`` from
 ``src/gym_coach`` plus the runtime dependencies vendored for the Lambda platform (arm64, Python
 3.13) with ``uv pip install --target``. The versions come from ``uv.lock`` (``uv export --frozen``),
 so a rebuild on another day vendors the same wheels.
@@ -42,7 +42,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FUNCTIONS: tuple[str, ...] = ("ingest", "retrieve", "answer")
+FUNCTIONS: tuple[str, ...] = ("ingest", "retrieve", "answer", "public")
 PLATFORM = "aarch64-manylinux2014"
 PYTHON_VERSION = "3.13"
 FIXED_MTIME = (1980, 1, 1, 0, 0, 0)  # the earliest a zip can record
