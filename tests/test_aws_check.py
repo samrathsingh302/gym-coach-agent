@@ -26,7 +26,7 @@ USER_ARN = f"arn:aws:iam::{ACCOUNT}:user/gym-coach-builder"
 FAKE_KEY_ID = "AKIAFAKEKEYID0000042"
 TODAY = date(2026, 11, 25)
 BUCKET = f"gym-coach-tfstate-{ACCOUNT}"
-HAIKU_ID = "eu.vendor.claude-haiku-5-5-fixture-v1:0"  # fixture strings, not real ids
+HAIKU_ID = "eu.vendor.claude-haiku-4-5-fixture-v1:0"  # fixture strings, not real ids
 TITAN_ID = "vendor.titan-embed-text-v2:fixture"
 BASE = ["--profile", "gym-coach", "--region", "eu-north-1", "--expect-account", ACCOUNT]
 
@@ -131,11 +131,11 @@ def _profile(pid: str, name: str, status: str = "ACTIVE") -> dict:
     }
 
 
-HAIKU = _profile(HAIKU_ID, "EU Claude Haiku 5.5")
+HAIKU = _profile(HAIKU_ID, "EU Claude Haiku 4.5")
 OTHERS = [
-    _profile("global.vendor.claude-haiku-5-5-fixture-v1:0", "Global Claude Haiku 5.5"),
+    _profile("global.vendor.claude-haiku-4-5-fixture-v1:0", "Global Claude Haiku 4.5"),
     _profile("eu.vendor.claude-sonnet-5-5-fixture-v1:0", "EU Claude Sonnet 5.5"),
-    _profile("eu.vendor.claude-haiku-4-5-fixture-v1:0", "EU Claude Haiku 4.5"),
+    _profile("eu.vendor.claude-haiku-5-5-fixture-v1:0", "EU Claude Haiku 5.5"),
 ]
 TITAN = {
     "modelArn": f"arn:aws:bedrock:eu-north-1::foundation-model/{TITAN_ID}",
@@ -284,12 +284,12 @@ def test_missing_haiku_eu_profile_is_a_named_fail(capsys):
     sess = FakeSession()
     _identity(sess)
     _credits(sess)
-    _bedrock(sess, profiles=OTHERS)  # a global Haiku 5.5 and an EU Haiku 4.5 do not count
+    _bedrock(sess, profiles=OTHERS)  # a global Haiku 4.5 and an EU Haiku 5.5 do not count
     _vectors(sess)
     _bucket_exists(sess)
     assert _run(sess, "--write-vars") == 1
     out = capsys.readouterr().out
-    assert ("answer model, Claude Haiku 5.5 (EU geo inference profile): FAIL - no ACTIVE EU geo "
+    assert ("answer model, Claude Haiku 4.5 (EU geo inference profile): FAIL - no ACTIVE EU geo "
             "inference profile") in out
     assert "RESULT: FAIL (answer model)" in out
     assert not aws_check.VARS_PATH.exists()  # nothing written on a FAIL
@@ -632,7 +632,7 @@ def test_bedrock_errors_are_named_fails(capsys):
     _bucket_exists(sess)
     assert _run(sess) == 1
     out = capsys.readouterr().out
-    assert "answer model, Claude Haiku 5.5 (EU geo inference profile): FAIL - " \
+    assert "answer model, Claude Haiku 4.5 (EU geo inference profile): FAIL - " \
            "list_inference_profiles ThrottlingException" in out
     assert "embed model, Titan Text Embeddings V2 (in-region, on demand): FAIL - " \
            "list_foundation_models AccessDeniedException" in out
@@ -786,7 +786,7 @@ def test_an_unreadable_guard_on_an_existing_bucket_is_a_named_fail(capsys):
 
 
 def test_an_ambiguous_haiku_match_is_a_named_fail_and_writes_nothing(capsys):
-    twin = _profile("eu.vendor.claude-haiku-5-5-fixture-v2:0", "EU Claude Haiku 5.5 v2")
+    twin = _profile("eu.vendor.claude-haiku-4-5-fixture-v2:0", "EU Claude Haiku 4.5 v2")
     sess = FakeSession()
     _identity(sess)
     _credits(sess)
@@ -795,7 +795,7 @@ def test_an_ambiguous_haiku_match_is_a_named_fail_and_writes_nothing(capsys):
     _bucket_exists(sess)
     assert _run(sess, "--write-vars") == 1
     out = capsys.readouterr().out
-    assert "answer model, Claude Haiku 5.5 (EU geo inference profile): FAIL - ambiguous: 2" in out
+    assert "answer model, Claude Haiku 4.5 (EU geo inference profile): FAIL - ambiguous: 2" in out
     assert HAIKU_ID in out and "fixture-v2:0" in out
     assert not aws_check.VARS_PATH.exists()
     sess.done()
