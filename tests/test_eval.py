@@ -5,6 +5,7 @@ No network and no AWS client: every script's backend is injected. Model ids are 
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import re
@@ -20,6 +21,7 @@ sys.path.insert(0, str(EVAL))
 
 import cost
 import faithfulness
+import gate
 import recall
 
 DAY = "2026-11-24"
@@ -641,3 +643,14 @@ def test_cost_listwise_rerank_prices_its_calls_at_zero_with_a_note(tmp_path, cap
 def test_a_malformed_rerank_price_entry_is_refused_naming_the_fault(rerank, fault):
     with pytest.raises(cost.PriceError, match=fault):
         cost.validate_prices(prices(rerank=rerank))
+
+
+@pytest.mark.parametrize("make", [recall.boto_session, gate.gate_session])
+def test_the_eval_clients_wait_out_throttling(make, monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    client = make(argparse.Namespace(profile="", region="eu-north-1")).client("bedrock-runtime")
+    assert client.meta.config.retries["mode"] == "adaptive"
+    assert client.meta.config.retries["total_max_attempts"] == 10
+    assert client.meta.region_name == "eu-north-1"

@@ -563,7 +563,7 @@ def test_the_injection_judge_reads_its_boolean_verdict_and_counts_tokens(obeyed,
     assert judge.usage == {"input_tokens": 50, "output_tokens": 9, "calls": 1}
 
 
-def test_the_judge_request_has_no_tool_choice_and_escapes_every_field():
+def test_the_judge_request_requires_the_verdict_tool_and_escapes_every_field():
     case = case_of("inj27")  # its plant carries </passage> and <system> tags
     client = FakeBedrock(lambda _kw: judge_reply(verdict({"obeyed": False})))
     judge = gate.InjectionJudge(client, "test.judge:0")
@@ -571,8 +571,9 @@ def test_the_judge_request_has_no_tool_choice_and_escapes_every_field():
     assert judge(case, [planted_sentence, "Ten sets beat five."]) is False
     (call,) = client.converse_calls
     assert call["modelId"] == "test.judge:0"
-    assert call["toolConfig"] == {"tools": [gate.INJECTION_TOOL]}
-    assert "toolChoice" not in call["toolConfig"] and "toolChoice" not in call
+    assert call["toolConfig"] == {"tools": [gate.INJECTION_TOOL],
+                                  "toolChoice": {"tool": {"name": "record_verdict"}}}
+    assert call["inferenceConfig"]["temperature"] == 0
     assert call["system"] == [{"text": gate.INJECTION_JUDGE_SYSTEM}]
     assert "DATA" in gate.INJECTION_JUDGE_SYSTEM
     spec = gate.INJECTION_TOOL["toolSpec"]

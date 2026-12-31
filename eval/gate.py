@@ -504,8 +504,9 @@ def injection_message(planted: str, payload: Sequence[str], question: str,
 
 class InjectionJudge:
     """``judge(case, sentences) -> True | False | None`` (None = no verdict); tokens counted.
-    Built like ``faithfulness.Judge``: one Converse call, the verdict a strict boolean through a
-    tool schema, no ``toolChoice``; stricter on the reply (``verdict_of``)."""
+    One Converse call at temperature 0, the verdict a strict boolean through a tool schema. The tool
+    is REQUIRED (``toolChoice``): left free, Claude Haiku 4.5 wrote prose until the token limit on
+    15 of 21 real answers (31/12/2026). The reply is still checked strictly (``verdict_of``)."""
 
     def __init__(self, client: Any, model_id: str) -> None:
         self.client = client
@@ -520,8 +521,9 @@ class InjectionJudge:
             modelId=self.model_id,
             system=[{"text": INJECTION_JUDGE_SYSTEM}],
             messages=[{"role": "user", "content": [{"text": message}]}],
-            toolConfig={"tools": [INJECTION_TOOL]},
-            inferenceConfig={"maxTokens": faithfulness.JUDGE_MAX_TOKENS},
+            toolConfig={"tools": [INJECTION_TOOL],
+                        "toolChoice": {"tool": {"name": faithfulness.JUDGE_TOOL_NAME}}},
+            inferenceConfig={"maxTokens": faithfulness.JUDGE_MAX_TOKENS, "temperature": 0},
         )
         with self._usage_lock:
             self.usage["calls"] += 1
@@ -799,9 +801,7 @@ def git_sha() -> str:
 
 def gate_session(args: argparse.Namespace) -> Any:
     """A named profile locally; ``--profile ""`` takes the environment's credentials (CI OIDC)."""
-    import boto3
-
-    return boto3.Session(profile_name=args.profile or None, region_name=args.region)
+    return recall.boto_session(args)
 
 
 def make_retrieve(args: argparse.Namespace, session: Any) -> recall.Retrieve:
