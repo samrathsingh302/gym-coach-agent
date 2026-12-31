@@ -71,12 +71,18 @@ _REASON_RE = re.compile(r"\[\s*reason\s*:\s*([A-Za-z_-]+)\s*\]", re.IGNORECASE)
 
 
 def _ids_in(content: str, known: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Known and unknown ids inside one ``[...]`` group (whole content first, then split)."""
-    content = content.strip()
-    if content in known:
-        return [content], []
-    tokens = [t for t in _TOKEN_SPLIT_RE.split(content) if t]
-    return [t for t in tokens if t in known], [t for t in tokens if t not in known]
+    """Known and unknown ids inside one ``[...]`` group (whole content first, then split). An id
+    written without its ``hevy:`` or ``doi:`` label is known when the labelled id is: the rest of
+    it is exact, so it names that one passage."""
+
+    def full(token: str) -> str | None:
+        return next((i for i in (token, f"hevy:{token}", f"doi:{token}") if i in known), None)
+
+    whole = full(content.strip())
+    if whole:
+        return [whole], []
+    tokens = [t for t in _TOKEN_SPLIT_RE.split(content.strip()) if t]
+    return [i for t in tokens if (i := full(t))], [t for t in tokens if not full(t)]
 
 
 def _split_line(line: str) -> list[str]:

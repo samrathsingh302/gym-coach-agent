@@ -111,6 +111,27 @@ def test_an_unknown_id_is_dropped_and_therefore_refuses():
     assert "doi:10.9999/made.up#1" not in str(out["answer"]) + str(out["citations"])
 
 
+def test_an_id_without_its_label_still_names_its_one_passage():
+    bare_s, bare_p = S1.id.removeprefix("hevy:"), P1.id.removeprefix("doi:")
+    reply = f"You pressed 60 kg for 8 [{bare_s}]. More sets, more growth [{bare_p}, {S1.id}]."
+    bedrock = FakeBedrock([text_reply(reply)])
+    out = answer("q", _retrieved(S1, P1, P2), bedrock, MODEL)
+    assert out["refused"] is False and len(bedrock.converse_calls) == 1
+    assert [s["citations"] for s in out["answer"]] == [[S1.id], [P1.id, S1.id]]
+
+
+@pytest.mark.parametrize("shorten", [
+    lambda: S1.id[:-1],  # cut short
+    lambda: S1.id.removeprefix("hevy:")[:8],  # only the start of it
+    lambda: "doi:" + S1.id.removeprefix("hevy:"),  # the wrong label
+    lambda: P1.id.partition("#")[0].removeprefix("doi:"),  # the paper, not the passage
+    lambda: "hevy:",
+])
+def test_an_id_that_is_not_exact_past_its_label_is_still_unknown(shorten):
+    sentences, uncited = parse_answer(f"You pressed 60 kg [{shorten()}].", {S1.id: S1, P1.id: P1})
+    assert sentences[0]["citations"] == [] and uncited == ["You pressed 60 kg."]
+
+
 def test_empty_passages_refuse_without_a_model_call():
     bedrock = FakeBedrock([])
     out = answer("What does research say about cold plunges?", _retrieved(kind="evidence"),
