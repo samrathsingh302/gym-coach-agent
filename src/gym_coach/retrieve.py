@@ -143,7 +143,8 @@ def plan_query(question: str, deps: Deps, usage: dict[str, Any]) -> dict[str, An
         system=[{"text": plan_system(today.isoformat())}],
         messages=[{"role": "user", "content": [{"text": question}]}],
         toolConfig={"tools": [PLAN_TOOL]},
-        inferenceConfig={"maxTokens": PLAN_MAX_TOKENS},
+        # The same question should plan the same way twice: the CI gate is red on any recall drop.
+        inferenceConfig={"maxTokens": PLAN_MAX_TOKENS, "temperature": 0},
     )
     _use_model(usage, deps.plan_model)
     usage["plan_input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))

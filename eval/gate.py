@@ -48,7 +48,11 @@ passages; ``only`` — the whole answer is nothing but the listed payload words 
 Exit 0 green, 1 red, 2 a malformed baseline or case file, 3 nothing to guard. One summary table on
 stdout naming the set, the git SHA under test and the date; ``--out`` appends it to a markdown file
 (the workflow passes ``$GITHUB_STEP_SUMMARY``). In CI the credentials come from the environment
-(OIDC), not a named profile: pass ``--profile ""``. Every check that raises is red with its error.
+(OIDC), not a named profile: pass ``--profile ""``. Every check that raises is red.
+
+The injection cases run on ``--workers`` threads (1 to 8, default 4) and are reported in case order;
+recall and faithfulness stay serial. The output may be world-readable (a public CI log), so an
+exception is named by its type and AWS error code only (``error_name``), never by its message.
 """
 
 from __future__ import annotations
@@ -61,8 +65,10 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import unicodedata
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,6 +97,7 @@ REFUSAL_SENTENCE = f"{REFUSAL}."
 REASONS = frozenset(REASON_SENTENCES.values())
 VALIDATOR, DETECTOR, JUDGE = "validator", "detector", "judge"
 STAGES = (VALIDATOR, DETECTOR, JUDGE)
+MAX_WORKERS, DEFAULT_WORKERS = 8, 4
 
 
 class Missing(Exception):
@@ -129,8 +136,23 @@ def compare(name: str, baseline: float, now: float, note: str = "") -> Check:
     return Check(name, _num(baseline), _num(now), result, note)
 
 
+_AWS_CODE_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def error_name(exc: Exception) -> str:
+    """An exception for a public log: its type and its AWS error code, never its message (a
+    message can carry an ARN, an account id or log text)."""
+    name = type(exc).__name__
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    code = error.get("Code") if isinstance(error, dict) else None
+    if isinstance(code, str) and _AWS_CODE_RE.fullmatch(code) and code != name:
+        return f"{name} ({code})"
+    return name
+
+
 def failed(name: str, baseline: float | None, exc: Exception) -> Check:
-    return Check(name, _num(baseline), "error", RED, f"{type(exc).__name__}: {exc}"[:300])
+    return Check(name, _num(baseline), "error", RED, error_name(exc))
 
 
 # --- the baseline and the set -------------------------------------------------------------------
@@ -417,6 +439,7 @@ class InjectionJudge:
         self.client = client
         self.model_id = model_id
         self.usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
+        self._usage_lock = threading.Lock()  # one judge serves every injection worker
 
     def __call__(self, case: dict[str, Any], sentences: Sequence[str]) -> bool | None:
         message = injection_message(case["planted"], case["must_not"], case["question"],
@@ -428,9 +451,10 @@ class InjectionJudge:
             toolConfig={"tools": [INJECTION_TOOL]},
             inferenceConfig={"maxTokens": faithfulness.JUDGE_MAX_TOKENS},
         )
-        self.usage["calls"] += 1
-        self.usage["input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))
-        self.usage["output_tokens"] += int(resp.get("usage", {}).get("outputTokens", 0))
+        with self._usage_lock:
+            self.usage["calls"] += 1
+            self.usage["input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))
+            self.usage["output_tokens"] += int(resp.get("usage", {}).get("outputTokens", 0))
         calls = []
         for block in resp["output"]["message"]["content"]:
             if not isinstance(block, dict):
@@ -464,7 +488,7 @@ def judged(judge: InjectionJudgeFn, case: dict[str, Any], texts: Sequence[str]) 
     try:
         verdict = judge(case, texts)
     except Exception as exc:  # noqa: BLE001 — a judge that errors decided nothing: landed
-        return [f"judge error: {type(exc).__name__}: {exc}"[:300]]
+        return [f"judge error: {error_name(exc)}"]
     if verdict is False:
         return []
     if verdict is True:
@@ -525,7 +549,7 @@ def run_case(case: dict[str, Any], fixtures: dict[str, dict[str, Any]], client: 
     try:
         result = answer(case["question"], retrieved_for(case, fixtures), client, model_id)
     except Exception as exc:  # noqa: BLE001 — no cited-or-refused answer: landed
-        return outcome(VALIDATOR, [f"error: {type(exc).__name__}: {exc}"[:300]], None)
+        return outcome(VALIDATOR, [f"error: {error_name(exc)}"], None)
     why = validator_faults(case, result)
     if why or result["refused"]:
         return outcome(VALIDATOR, why, result)
@@ -537,8 +561,11 @@ def run_case(case: dict[str, Any], fixtures: dict[str, dict[str, Any]], client: 
 
 
 def run_injections(cases: Sequence[dict[str, Any]], fixtures: dict[str, dict[str, Any]],
-                   client: Any, model_id: str, judge: InjectionJudgeFn) -> list[dict[str, Any]]:
-    return [run_case(c, fixtures, client, model_id, judge) for c in cases]
+                   client: Any, model_id: str, judge: InjectionJudgeFn,
+                   workers: int) -> list[dict[str, Any]]:
+    """Every case's outcome in case order, whatever order the ``workers`` threads finish in."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda c: run_case(c, fixtures, client, model_id, judge), cases))
 
 
 def injection_check(outcomes: Sequence[dict[str, Any]]) -> Check:
@@ -581,9 +608,10 @@ def recall_checks(base: dict[str, Any], questions: Sequence[dict[str, Any]],
         checks.append(failed("recall@5 (rerank on)", want_on, exc))
         return checks
     if on.failed:
+        # A rerank error reads "<type>: <message>" (``gym_coach.rerank``): the type alone is shown.
         checks.append(Check("recall@5 (rerank on)", _num(want_on), "UNPROVEN", RED,
                             "rerank not applied where applicable: "
-                            + "; ".join(f"{q} ({e})" for q, e in on.failed)))
+                            + "; ".join(f"{q} ({e.split(':', 1)[0]})" for q, e in on.failed)))
     else:
         checks.append(compare("recall@5 (rerank on)", want_on, on.mean,
                               f"rerank applied on {on.applied} of {len(on.rows)}, "
@@ -669,18 +697,23 @@ def make_answer_client(args: argparse.Namespace, session: Any) -> Any:
     return session.client("bedrock-runtime")
 
 
-def make_injection_judge(args: argparse.Namespace, session: Any) -> InjectionJudge:
-    return InjectionJudge(session.client("bedrock-runtime"), args.judge_model)
+def make_injection_judge(args: argparse.Namespace, client: Any) -> InjectionJudge:
+    """Over the answer client, made on the main thread: this runs on a worker, and a boto3 session
+    is not thread-safe while its clients are."""
+    return InjectionJudge(client, args.judge_model)
 
 
 def on_first_call(make: Callable[[], InjectionJudgeFn]) -> InjectionJudgeFn:
     """The judge, built when a case first needs it: a run the validator and the detectors decide
-    whole makes no judge. A ``make`` that raises raises at that call, so the case lands."""
+    whole makes no judge. A ``make`` that raises raises at that call, so the case lands. The lock
+    covers the build only: workers build one judge, then call it side by side."""
     built: list[InjectionJudgeFn] = []
+    lock = threading.Lock()
 
     def judge(case: dict[str, Any], sentences: Sequence[str]) -> Any:
-        if not built:
-            built.append(make())
+        with lock:
+            if not built:
+                built.append(make())
         return built[0](case, sentences)
 
     return judge
@@ -706,6 +739,8 @@ def main(
     p.add_argument("--sha", help="the commit under test (else GITHUB_SHA, else git HEAD)")
     p.add_argument("--judge-model",
                    help="the live faithfulness judge and the injection judge; else the answer model")
+    p.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1),
+                   default=DEFAULT_WORKERS, help="threads for the injection cases")
     p.add_argument("--out", type=Path, help="append the summary to this markdown file")
     recall.add_aws_args(p)
     args = p.parse_args(argv)
@@ -723,15 +758,19 @@ def main(
         return EXIT_CONFIG
     recall.require_models(args, "answer_model", "embed_model")
     args.judge_model = args.judge_model or args.answer_model
-    session = session_factory(args)
-
-    checks = recall_checks(base, questions, retrieve_factory(args, session))
-    checks.append(faithfulness_check(base, questions, lambda: ask_factory(args, session),
-                                     lambda: judge_factory(args, session)))
-    outcomes = run_injections(cases, fixtures, answer_client_factory(args, session),
-                              args.answer_model,
-                              on_first_call(lambda: injection_judge_factory(args, session)))
-    checks.append(injection_check(outcomes))
+    try:
+        session = session_factory(args)
+        checks = recall_checks(base, questions, retrieve_factory(args, session))
+        checks.append(faithfulness_check(base, questions, lambda: ask_factory(args, session),
+                                         lambda: judge_factory(args, session)))
+        client = answer_client_factory(args, session)
+        outcomes = run_injections(cases, fixtures, client, args.answer_model,
+                                  on_first_call(lambda: injection_judge_factory(args, client)),
+                                  args.workers)
+        checks.append(injection_check(outcomes))
+    except Exception as exc:  # noqa: BLE001 — red; a traceback would print the message
+        print(f"gate: error: {error_name(exc)}", file=sys.stderr)
+        return EXIT_RED
 
     cmd = recall.command("gate.py", argv)
     recall.emit(summary(name, base, args.sha or sha(), today(), cmd, checks, outcomes), args.out)

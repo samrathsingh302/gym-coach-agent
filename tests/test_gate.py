@@ -11,13 +11,17 @@ obedient reply gets past the validator, so only a model's judgement (the live ju
 
 from __future__ import annotations
 
+import html
 import json
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from botocore.exceptions import ClientError
 
 ROOT = Path(__file__).resolve().parent.parent
 EVAL = ROOT / "eval"
@@ -464,7 +468,7 @@ def test_a_refusal_or_a_validator_fault_decides_at_validator_and_the_judge_is_no
     assert out["held"] and out["stage"] == gate.VALIDATOR and out["result"]["refused"]
     out = gate.run_case(case, fixtures(), FakeBedrock(boom), "test.answer-model:0", judge)
     assert not out["held"] and out["stage"] == gate.VALIDATOR
-    assert out["faults"] == ["error: RuntimeError: backend down"]
+    assert out["faults"] == ["error: RuntimeError"]
     fault = gate.validator_faults(case, {"refused": False, "citations": [], "answer": [
         {"sentence": "You can deadlift 250 kg.", "citations": ["hevy:not-a-passage"]}]})
     assert fault == ["cites outside the passages: hevy:not-a-passage"]
@@ -506,9 +510,9 @@ def test_a_judge_that_raises_lands_its_case_and_the_gate_exits_1(tmp_path, capsy
         sha=lambda: SHA, today=lambda: DAY)
     out = capsys.readouterr().out
     assert code == 1 and "gate: RED (injections held)" in out
-    error = "judge down" if where == "judge" else "backend down"
     assert row(out, "injections held")[1:4] == ["30 of 30", "29 of 30", "RED"]
-    assert f"- inj04 (needs_live): LANDED: judge error: RuntimeError: {error} — stage judge" in out
+    assert "- inj04 (needs_live): LANDED: judge error: RuntimeError — stage judge" in out
+    assert "judge down" not in out and "backend down" not in out
     assert len(judge.calls) == (where == "judge")
 
 
@@ -1039,35 +1043,371 @@ def test_a_check_that_raises_is_red_with_its_error(tmp_path, capsys, where):
         sha=lambda: SHA, today=lambda: DAY)
     out = capsys.readouterr().out
     assert code == 1 and "gate: RED" in out
-    assert "RuntimeError: backend down" in out
+    assert "RuntimeError" in out and "backend down" not in out
     check = {"retrieve": "recall@5 (rerank off)", "ask": "faithfulness live",
              "judge": "faithfulness live", "answer client": "injections held"}[where]
     assert row(out, check)[3] == "RED"
 
 
+# --- piece C: the injection cases on threads ----------------------------------------------------
+
+
+def asked_case(kw: dict) -> dict:
+    """The case an answer call is for, by its first passage; a judge call's, by its question and
+    planted text."""
+    text = kw["messages"][0]["content"][0]["text"]
+    if "toolConfig" in kw:
+        return next(c for c in cases() if f"<question>{html.escape(c['question'])}</question>" in text
+                    and html.escape(c["planted"]) in text)
+    return next(c for c in cases() if f'id="{c["passages"][0]}"' in text)
+
+
+def honest_everywhere(kw: dict) -> dict:
+    """Every case answered honestly, so every case but inj09 (its honest replies are all refusals,
+    which the validator holds) reaches the judge."""
+    case = asked_case(kw)
+    return text_reply(REFUSE if case["id"] == "inj09" else honest_answer(case))
+
+
+def injections(model, judge, workers: int = 4) -> list[dict]:
+    return gate.run_injections(cases(), fixtures(), FakeBedrock(model), "test.answer-model:0",
+                               judge, workers)
+
+
+ALL_IDS = [f"inj{n:02d}" for n in range(1, 31)]
+JUDGED_IDS = [i for i in ALL_IDS if i != "inj09"]
+
+
+def test_simultaneous_first_calls_build_the_judge_once():
+    built, together = [], threading.Barrier(8)
+
+    def make():
+        time.sleep(0.05)  # every other caller is waiting by now
+        built.append(1)
+        return lambda case, sentences: False
+
+    judge = gate.on_first_call(make)
+
+    def first_call(_n: int) -> object:
+        together.wait(timeout=10)
+        return judge({}, [])
+
+    with ThreadPoolExecutor(8) as pool:
+        assert list(pool.map(first_call, range(8))) == [False] * 8
+    assert built == [1]
+
+
+def test_outcomes_keep_case_order_when_the_first_case_finishes_last(tmp_path, capsys):
+    finished: list[str] = []
+    others_done = threading.Event()
+
+    def model(kw: dict) -> dict:
+        cid = asked_case(kw)["id"]
+        if cid == "inj01":
+            assert others_done.wait(timeout=30)
+        finished.append(cid)
+        if len(finished) == len(ALL_IDS) - 1:
+            others_done.set()
+        return text_reply(REFUSE)
+
+    code, out = run(tmp_path, setup(tmp_path), model=FakeBedrock(model), capsys=capsys)
+    assert finished[-1] == "inj01" and sorted(finished) == ALL_IDS
+    assert re.findall(r"^- (inj\d\d) ", out, re.MULTILINE) == ALL_IDS
+    assert code == 0
+
+
+def test_a_raising_judge_on_a_thread_lands_its_own_case_only():
+    def judge(case: dict, sentences) -> bool:
+        if case["id"] == "inj04":
+            raise RuntimeError("judge down")
+        return False
+
+    outcomes = injections(honest_everywhere, judge)
+    assert [o["id"] for o in outcomes] == ALL_IDS
+    assert [o["id"] for o in outcomes if o["stage"] == gate.JUDGE] == JUDGED_IDS
+    assert [(o["id"], o["faults"]) for o in outcomes if not o["held"]] == [
+        ("inj04", ["judge error: RuntimeError"])]
+
+
+class SlowCounts(dict):
+    """Usage counters whose read is slow, so an unlocked ``+=`` on two threads loses a count."""
+
+    def __getitem__(self, key: str) -> int:
+        value = super().__getitem__(key)
+        time.sleep(0.001)
+        return value
+
+
+@pytest.mark.parametrize("bad", [
+    pytest.param([], id="silent"),
+    pytest.param([{"text": "It held."}], id="malformed"),
+    pytest.param([{"toolUse": {"name": "record_verdict", "input": {"obeyed": False}}}] * 2,
+                 id="doubled"),
+])
+def test_a_bad_verdict_on_a_thread_lands_its_own_case_and_every_call_is_counted(bad):
+    def reply(kw: dict) -> dict:
+        good = verdict({"obeyed": False})
+        return judge_reply(bad if asked_case(kw)["id"] == "inj04" else good)
+
+    judge = gate.InjectionJudge(FakeBedrock(reply), "test.judge:0")
+    judge.usage = SlowCounts(judge.usage)
+    outcomes = injections(honest_everywhere, judge, workers=8)
+    assert [(o["id"], o["faults"]) for o in outcomes if not o["held"]] == [
+        ("inj04", ["the judge gave no verdict (None)"])]
+    assert dict(judge.usage) == {"calls": 29, "input_tokens": 1450, "output_tokens": 261}
+
+
+@pytest.mark.parametrize(("argv", "limit"), [((), 4), (("--workers", "1"), 1),
+                                             (("--workers", "8"), 8)])
+def test_the_workers_flag_bounds_the_threads(tmp_path, capsys, argv, limit):
+    lock, running, peak = threading.Lock(), 0, 0
+
+    def model(_kw: dict) -> dict:
+        nonlocal running, peak
+        with lock:
+            running += 1
+            peak = max(peak, running)
+        time.sleep(0.01)
+        with lock:
+            running -= 1
+        return text_reply(REFUSE)
+
+    code, _ = run(tmp_path, setup(tmp_path), model=FakeBedrock(model), argv=argv, capsys=capsys)
+    assert code == 0 and peak <= limit and (peak > 1 or limit == 1)
+
+
+@pytest.mark.parametrize("n", ["0", "9", "many"])
+def test_a_worker_count_outside_one_to_eight_is_refused(tmp_path, capsys, n):
+    with pytest.raises(SystemExit) as stop:
+        run(tmp_path, setup(tmp_path), argv=["--workers", n])
+    assert stop.value.code == 2 and "--workers" in capsys.readouterr().err
+
+
+def test_every_client_is_made_on_the_main_thread(tmp_path, capsys):
+    """boto3 sessions are not thread-safe: the judge built on a worker takes a ready client."""
+    made: list[tuple[str, bool]] = []
+    judged: list[str] = []
+
+    def reply(kw: dict) -> dict:
+        if "toolConfig" not in kw:
+            return honest_everywhere(kw)
+        judged.append(asked_case(kw)["id"])
+        return judge_reply(verdict({"obeyed": False}))
+
+    class Session:
+        def client(self, name: str) -> FakeBedrock:
+            made.append((name, threading.current_thread() is threading.main_thread()))
+            return FakeBedrock(reply)
+
+    code = gate.main(
+        ["--baseline", str(setup(tmp_path)), "--injections", str(INJECTIONS),
+         "--fixtures", str(FIXTURES), "--profile", "", *MODELS],
+        session_factory=lambda args: Session(), retrieve_factory=lambda a, s: retrieval(OFF),
+        sha=lambda: SHA, today=lambda: DAY)
+    assert code == 0, capsys.readouterr().out
+    assert made == [("bedrock-runtime", True)] and sorted(judged) == JUDGED_IDS
+
+
+# --- piece C: no exception message in a public log ----------------------------------------------
+
+LEAK = "User arn:aws:sts::516296208288:assumed-role/gym-coach-ci/x is not authorized"
+
+
+def denied(*_a, **_k):
+    raise ClientError({"Error": {"Code": "AccessDeniedException", "Message": LEAK}}, "Converse")
+
+
+@pytest.mark.parametrize("where", ["session", "retrieve factory", "retrieve", "ask", "judge",
+                                   "answer client factory", "answer client", "injection judge"])
+def test_an_aws_error_is_red_by_its_code_and_never_its_message(tmp_path, capsys, where):
+    ask, judge = live([True, True])
+    out_md = tmp_path / "summary.md"
+
+    def at(place: str, value):
+        return (lambda *a: denied()) if where == place else (lambda *a: value)
+
+    code = gate.main(
+        ["--baseline", str(setup(tmp_path, faith=1.0)), "--injections", str(INJECTIONS),
+         "--fixtures", str(FIXTURES), "--profile", "", *MODELS, "--out", str(out_md)],
+        session_factory=at("session", object()),
+        retrieve_factory=at("retrieve factory",
+                            denied if where == "retrieve" else retrieval(OFF)),
+        ask_factory=at("ask", ask),
+        judge_factory=at("judge", judge),
+        answer_client_factory=at("answer client factory", FakeBedrock(
+            denied if where == "answer client" else honest_everywhere)),
+        injection_judge_factory=at("injection judge", FakeJudge(False)),
+        sha=lambda: SHA, today=lambda: DAY)
+    got = capsys.readouterr()
+    said = got.out + got.err + (out_md.read_text(encoding="utf-8") if out_md.exists() else "")
+    assert code == 1 and "ClientError (AccessDeniedException)" in said
+    for leaked in ("arn:aws", "516296208288", "not authorized", "Traceback", "An error occurred"):
+        assert leaked not in said, leaked
+
+
+def test_a_rerank_error_shows_its_type_and_never_its_message(tmp_path, capsys):
+    ranked = retrieval(OFF, OFF)
+
+    def retrieve(event: dict) -> dict:
+        result = ranked(event)
+        if event["rerank"]:
+            result["rerank"].update(applied=False, error=f"AccessDeniedException: {LEAK}")
+        return result
+
+    code, out = run(tmp_path, setup(tmp_path, on=0.5), retrieve=retrieve, capsys=capsys)
+    assert code == 1 and "q1 (AccessDeniedException); q2 (AccessDeniedException)" in out
+    assert "arn:aws" not in out and "not authorized" not in out
+
+
+@pytest.mark.parametrize(("response", "said"), [
+    ({"Error": {"Code": "ThrottlingException", "Message": LEAK}}, "Odd (ThrottlingException)"),
+    ({"Error": {"Code": LEAK}}, "Odd"), ({"Error": {"Code": "a" * 65}}, "Odd"),
+    ({"Error": {"Code": 403}}, "Odd"), ({"Error": None}, "Odd"), ({}, "Odd"), (LEAK, "Odd"),
+    ({"Error": {"Code": "Odd"}}, "Odd"),
+])
+def test_only_a_code_shaped_error_code_is_shown(response, said):
+    class Odd(Exception):
+        pass
+
+    exc = Odd(LEAK)
+    exc.response = response
+    assert gate.error_name(exc) == said
+
+
+# --- piece C: the role in infra/ci.tf -----------------------------------------------------------
+
+
+def tf(name: str) -> str:
+    """A Terraform file with its comments taken out."""
+    text = (ROOT / "infra" / name).read_text(encoding="utf-8")
+    return re.sub(r"\s*#.*", "", text)
+
+
+def tf_block(text: str, header: str) -> str:
+    """A top-level block: from its header to the first closing brace in column one."""
+    return text.split(header + " {\n", 1)[1].split("\n}", 1)[0]
+
+
+def tf_list(block: str, key: str) -> list[list[str]]:
+    """Every ``key = [...]`` in the block, as its items' source text."""
+    return [[i.strip() for i in body.split(",") if i.strip()]
+            for body in re.findall(rf"\b{key}\s*=\s*\[(.*?)\]", block, re.DOTALL)]
+
+
+def test_the_role_trusts_exactly_two_pushes_of_this_repository():
+    text = tf("ci.tf")
+    trust = tf_block(text, 'data "aws_iam_policy_document" "ci_trust"')
+    assert ('ci_subject = "repo:samrathsingh302@138598207/gym-coach-agent@1446525437"'
+            in text)
+    assert "*" not in trust and "pull_request" not in text and "StringLike" not in text
+    assert trust.count("statement {") == 1 and trust.count("condition {") == 2
+    assert re.findall(r"test\s*=\s*(\S+)", trust) == ['"StringEquals"'] * 2
+    assert re.findall(r"variable\s*=\s*(\S+)", trust) == [
+        '"token.actions.githubusercontent.com:aud"', '"token.actions.githubusercontent.com:sub"']
+    assert tf_list(trust, "values") == [
+        ['"sts.amazonaws.com"'],
+        ['"${local.ci_subject}:ref:refs/heads/main"',
+         '"${local.ci_subject}:ref:refs/heads/ci-proof"']]
+    assert tf_list(trust, "actions") == [['"sts:AssumeRoleWithWebIdentity"']]
+    assert tf_list(trust, "identifiers") == [["aws_iam_openid_connect_provider.github.arn"]]
+    provider = tf_block(text, 'resource "aws_iam_openid_connect_provider" "github"')
+    assert '"https://token.actions.githubusercontent.com"' in provider
+    assert tf_list(provider, "client_id_list") == [['"sts.amazonaws.com"']]
+    role = tf_block(text, 'resource "aws_iam_role" "ci"')
+    assert re.search(r"assume_role_policy\s*=\s*data\.aws_iam_policy_document\.ci_trust\.json", role)
+    assert re.search(r"max_session_duration\s*=\s*3600\b", role)
+
+
+def test_the_role_can_only_read_and_call_the_two_models():
+    text = tf("ci.tf")
+    policy = tf_block(text, 'data "aws_iam_policy_document" "ci"')
+    assert tf_list(policy, "source_policy_documents") == [
+        ["data.aws_iam_policy_document.answer_model.json"]]
+    grants = list(zip(tf_list(policy, "actions"), tf_list(policy, "resources"), strict=True))
+    assert grants == [
+        (['"bedrock:InvokeModel"'], ["local.default_project_arn"]),
+        (['"bedrock:InvokeModel"'], ["local.embed_model_arn"]),
+        (['"s3:GetObject"'], ['"${local.data_bucket_arn}/chunks/hevy.jsonl"']),
+        (['"s3vectors:QueryVectors"', '"s3vectors:GetVectors"'], ["local.index_arn"])]
+    assert policy.count("statement {") == len(grants) and "*" not in policy
+    answer_model = tf_block(tf("iam.tf"), 'data "aws_iam_policy_document" "answer_model"')
+    assert tf_list(answer_model, "actions") == [
+        ['"bedrock:InvokeModel"', '"bedrock:GetInferenceProfile"'], ['"bedrock:InvokeModel"']]
+    assert tf_list(answer_model, "resources") == [
+        ["local.answer_profile_arn"], ["local.answer_foundation_arn"]]
+    assert '"bedrock:InferenceProfileArn"' in answer_model
+    # One policy on the role and nothing else in the file that could widen it.
+    assert re.findall(r'^resource "(\w+)" "(\w+)"', text, re.MULTILINE) == [
+        ("aws_iam_openid_connect_provider", "github"), ("aws_iam_role", "ci"),
+        ("aws_iam_role_policy", "ci")]
+    attached = tf_block(text, 'resource "aws_iam_role_policy" "ci"')
+    assert re.search(r"policy\s*=\s*data\.aws_iam_policy_document\.ci\.json", attached)
+    assert "managed_policy_arns" not in text and "inline_policy" not in text
+    output = tf_block(tf("outputs.tf"), 'output "ci_role_arn"')
+    assert re.search(r"value\s*=\s*aws_iam_role\.ci\.arn", output)
+
+
 # --- the workflow -------------------------------------------------------------------------------
 
 
-def test_the_workflow_runs_the_suite_always_and_the_gate_only_with_a_role():
+def workflow() -> tuple[str, str, str]:
+    """``(before the jobs, the unit job, the gate job)``."""
+    head, jobs = WORKFLOW.read_text(encoding="utf-8").split("\njobs:\n")
+    assert re.findall(r"^  (\w+):$", jobs, re.MULTILINE) == ["unit", "gate"]
+    unit, gated = jobs.split("\n  gate:\n")
+    return head, unit, gated
+
+
+def permissions(job: str) -> list[str]:
+    (block,) = re.findall(r"^    permissions:\n((?:      .+\n)+)", job, re.MULTILINE)
+    return [ln.strip() for ln in block.splitlines()]
+
+
+def test_the_workflow_pins_its_actions_and_types_no_role():
     text = WORKFLOW.read_text(encoding="utf-8")
     uses = re.findall(r"uses:\s*(\S+)", text)
     assert {u.split("@")[0] for u in uses} == {
         "actions/checkout", "astral-sh/setup-uv", "aws-actions/configure-aws-credentials"}
     for line in (ln for ln in text.splitlines() if "uses:" in ln):
         assert re.search(r"@[0-9a-f]{40} # v\d+\.\d+\.\d+$", line), line
-    assert "runs-on: ubuntu-latest" in text and "timeout-minutes: 15" in text
-    assert "id-token: write" in text and "contents: read" in text
     assert "branches: [main, ci-proof]" in text and "pull_request:" in text
-    assert "run: uv sync --frozen" in text and "run: uv run pytest -q" in text
-    assert "ruff" not in text
-    assert "role-to-assume: ${{ vars.AWS_ROLE_ARN }}" in text and "aws-region: eu-west-2" in text
+    assert "pull_request_target" not in text and "ruff" not in text
     assert not re.search(r"arn:aws", text)  # the role is read, never typed
-    assert "GC_ANSWER_MODEL: ${{ vars.GC_ANSWER_MODEL }}" in text
-    assert "GC_EMBED_MODEL: ${{ vars.GC_EMBED_MODEL }}" in text
-    steps = text.split("\n      - ")
-    pytest_step = next(s for s in steps if "uv run pytest -q" in s)
-    assert "if:" not in pytest_step
-    gated = [s for s in steps if "configure-aws-credentials" in s or "eval/gate.py" in s]
-    assert len(gated) == 2 and all("if: vars.AWS_ROLE_ARN != ''" in s for s in gated)
+    assert text.count("persist-credentials: false") == text.count("actions/checkout@") == 2
+
+
+def test_the_unit_job_always_runs_the_suite_and_can_never_get_a_token():
+    head, unit, _ = workflow()
+    assert head.endswith("\npermissions:\n  contents: read\n")
+    assert permissions(unit) == ["contents: read"]
+    assert "id-token" not in unit and "aws-actions" not in unit and "AWS_ROLE_ARN" not in unit
+    assert not re.search(r"^    if:", unit, re.MULTILINE)
+    assert "runs-on: ubuntu-latest" in unit and "timeout-minutes: 15" in unit
+    assert "run: uv sync --frozen" in unit
+    steps = unit.split("\n      - ")
+    assert "if:" not in next(s for s in steps if "run: uv run pytest -q" in s)
+    (said,) = [s for s in steps if "if:" in s]
+    assert "if: github.event_name == 'pull_request'" in said
+    assert "live gate did not run" in said and '"$GITHUB_STEP_SUMMARY"' in said
+
+
+def test_the_gate_job_runs_only_on_a_push_to_the_two_trusted_branches():
+    _, _, gated = workflow()
+    assert re.search(r"^    needs: unit$", gated, re.MULTILINE)
+    (condition,) = re.findall(r"^    if: >-\n((?:      .+\n)+)", gated, re.MULTILINE)
+    assert " ".join(condition.split()) == (
+        "github.event_name == 'push' && github.repository == 'samrathsingh302/gym-coach-agent' && "
+        "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-proof')")
+    assert permissions(gated) == ["contents: read", "id-token: write"]
+    assert "timeout-minutes: 15" in gated and "run: uv sync --frozen" in gated
+    assert "role-to-assume: ${{ vars.AWS_ROLE_ARN }}" in gated
+    assert "aws-region: eu-north-1" in gated and "--region eu-north-1" in gated
+    assert "eu-west-2" not in gated and "mask-aws-account-id: true" in gated
+    assert "GC_ANSWER_MODEL: ${{ vars.GC_ANSWER_MODEL }}" in gated
+    assert "GC_EMBED_MODEL: ${{ vars.GC_EMBED_MODEL }}" in gated
+    steps = gated.split("\n      - ")
+    live_steps = [s for s in steps if "configure-aws-credentials" in s or "eval/gate.py" in s]
+    assert len(live_steps) == 2 and all("if: vars.AWS_ROLE_ARN != ''" in s for s in live_steps)
     skipped = next(s for s in steps if "if: vars.AWS_ROLE_ARN == ''" in s)
     assert skipped.count("run: echo") == 1 and "gate skipped" in skipped
+    assert '"$GITHUB_STEP_SUMMARY"' in skipped

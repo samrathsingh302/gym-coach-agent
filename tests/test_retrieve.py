@@ -185,6 +185,7 @@ def test_the_plan_resolves_last_12_weeks_and_an_exercise_against_london_today():
     assert "2026-11-24" in call["system"][0]["text"]
     assert call["toolConfig"]["tools"][0]["toolSpec"]["name"] == PLAN_TOOL_NAME
     assert "toolChoice" not in call["toolConfig"]  # no forcing (plan clause f)
+    assert call["inferenceConfig"] == {"maxTokens": 300, "temperature": 0}
     assert out["usage"]["plan_input_tokens"] == 120 and out["usage"]["plan_output_tokens"] == 30
 
 

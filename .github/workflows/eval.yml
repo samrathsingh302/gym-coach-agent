@@ -1,8 +1,9 @@
 # The eval gate (plan ticket 10; written offline by ticket 10a).
-# The unit suite always runs. The gate needs AWS (the live index and Bedrock) through GitHub OIDC,
-# so it runs only when the repository variable AWS_ROLE_ARN is set; otherwise one line says it was
-# skipped and the run stays green: main is never red for want of a role, and no step waits on
-# credentials. The model ids come from repository variables of the same names, never typed here.
+# `unit` runs on every push and pull request and can never ask for an AWS token. `gate` needs AWS
+# (the live index and Bedrock) through GitHub OIDC, so it is a job of its own that runs only on a
+# push to this repository's main or ci-proof, the two subjects infra/ci.tf trusts. Without the
+# repository variable AWS_ROLE_ARN it says it was skipped and stays green. The model ids come from
+# repository variables of the same names, never typed here.
 # Actions are pinned to full commit SHAs, read 25/11/2026 from each repository's latest release.
 name: eval
 
@@ -12,15 +13,22 @@ on:
   pull_request:
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
-  eval:
+  unit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
+      - name: Live gate not run (pull request)
+        if: github.event_name == 'pull_request'
+        run: echo "live gate did not run - a pull request runs the unit tests only; recall and injections were not checked live" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
@@ -33,16 +41,41 @@ jobs:
       - name: Unit tests
         run: uv run pytest -q
 
+  gate:
+    needs: unit
+    if: >-
+      github.event_name == 'push' &&
+      github.repository == 'samrathsingh302/gym-coach-agent' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-proof')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
       - name: Gate skipped (no role)
         if: vars.AWS_ROLE_ARN == ''
-        run: echo "gate skipped - no AWS_ROLE_ARN repository variable, so no role to assume; unit tests only"
+        run: echo "gate skipped - no AWS_ROLE_ARN repository variable, so no role to assume; unit tests only" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Python from .python-version
+        run: uv python install
+
+      - name: Dependencies
+        run: uv sync --frozen
 
       - name: AWS credentials (OIDC)
         if: vars.AWS_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: eu-west-2
+          aws-region: eu-north-1
+          mask-aws-account-id: true
 
       - name: Gate
         if: vars.AWS_ROLE_ARN != ''
@@ -58,5 +91,5 @@ jobs:
           --injections eval/injections.jsonl
           --fixtures eval/injection_fixtures.jsonl
           --profile ""
-          --region eu-west-2
+          --region eu-north-1
           --out "$GITHUB_STEP_SUMMARY"
