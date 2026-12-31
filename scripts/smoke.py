@@ -250,7 +250,8 @@ def make_retrieve(args: argparse.Namespace) -> recall.Retrieve:
 
 
 def make_asker(args: argparse.Namespace) -> Asker:
-    url = ask_mod.resolve_url(args.url)
+    url = ask_mod.resolve_url(args.url,
+                              from_terraform=lambda: ask_mod.terraform_url(profile=args.profile))
     ask_mod.check_region(url, args.region)  # once, before anything is asked
     return lambda question: ask_mod.ask(question, url=url, region=args.region, profile=args.profile)
 
@@ -272,6 +273,8 @@ def main(
     p.add_argument("--retrieve-fn", default=os.environ.get("GC_RETRIEVE_FN", recall.DEFAULT_RETRIEVE_FN))
     ask_mod.add_endpoint_args(p, aws=False)
     recall.add_aws_args(p)  # --profile, --region and the local path's model ids
+    # The endpoint's region (re-plan 26/11/2026: eu-north-1) is the client's, not recall.py's.
+    p.set_defaults(region=os.environ.get("AWS_REGION", ask_mod.DEFAULT_REGION))
     args = p.parse_args(argv)
     try:
         questions = recall.load_jsonl(args.questions, QUESTION_KEYS)

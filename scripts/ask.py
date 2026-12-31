@@ -2,7 +2,7 @@
 
     uv run python scripts/ask.py --question "…" [--kind history|evidence|coaching]
         [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--exercise NAME] [--rerank] [--json]
-        [--url URL] [--profile gym-coach] [--region eu-west-2]
+        [--url URL] [--profile gym-coach] [--region eu-north-1]
 
 The function URL uses ``AWS_IAM`` auth (Q4 default), so every request is signed with SigV4 for
 service ``lambda`` through botocore's own signer, with the credentials of the profile read at call
@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 SERVICE = "lambda"
 DEFAULT_PROFILE = "gym-coach"
-DEFAULT_REGION = "eu-west-2"
+DEFAULT_REGION = "eu-north-1"  # re-plan 26/11/2026: B1 runs in Stockholm
 TIMEOUT_S = 90  # the answer Lambda's own timeout is 60 s
 KINDS = ("history", "evidence", "coaching")
 
@@ -158,15 +158,18 @@ def ask(
 # --- the URL ------------------------------------------------------------------------------------
 
 
-def terraform_url(infra: Path = ROOT / "infra") -> str | None:
+def terraform_url(infra: Path = ROOT / "infra", profile: str | None = None) -> str | None:
     """The function URL from ``terraform output -json``: the one output whose name ends in ``url``
-    and whose value is an https URL. ``None`` when Terraform, its state or such an output is absent."""
+    and whose value is an https URL. ``None`` when Terraform, its state or such an output is absent.
+    The state lives in an S3 backend, so Terraform reads it with ``profile`` (``AWS_PROFILE``) —
+    the same profile that signs the request (job ticket 6: without it the read finds no credentials)."""
     if not infra.is_dir():
         return None
+    env = {**os.environ, "AWS_PROFILE": profile} if profile else None
     try:
         proc = subprocess.run(
             ["terraform", f"-chdir={infra}", "output", "-json"],
-            capture_output=True, text=True, timeout=60, check=False,
+            capture_output=True, text=True, timeout=60, check=False, env=env,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -322,7 +325,7 @@ def main(
     transport: Transport = urllib_transport,
     credentials: Any = None,
     env: dict[str, str] | None = None,
-    from_terraform: Callable[[], str | None] = terraform_url,
+    from_terraform: Callable[[], str | None] | None = None,
 ) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--question", required=True)
@@ -335,7 +338,8 @@ def main(
     add_endpoint_args(p)
     args = p.parse_args(list(sys.argv[1:] if argv is None else argv))
     try:
-        url = resolve_url(args.url, env, from_terraform)
+        url = resolve_url(args.url, env,
+                          from_terraform or (lambda: terraform_url(profile=args.profile)))
         result, latency_ms = ask(
             args.question, url=url, region=args.region, credentials=credentials,
             profile=args.profile, transport=transport, kind=args.kind, since=args.since,
