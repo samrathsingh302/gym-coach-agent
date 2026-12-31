@@ -54,9 +54,9 @@ def _touch_all(root: Path, when: float) -> None:
         os.utime(p, (when, when))
 
 
-def test_three_zips_named_per_function(tmp_path, src, deps):
+def test_four_zips_named_per_function(tmp_path, src, deps):
     paths = _build(tmp_path / "build", src, deps)
-    assert [p.name for p in paths] == ["ingest.zip", "retrieve.zip", "answer.zip"]
+    assert [p.name for p in paths] == ["ingest.zip", "retrieve.zip", "answer.zip", "public.zip"]
     assert all(p.is_file() for p in paths)
 
 
@@ -202,15 +202,15 @@ def test_check_reproducible_fails_naming_the_entry_that_holds_the_path(src, monk
     assert "first differing entry: boto3/__init__.py" in capsys.readouterr().err
 
 
-def test_last_line_names_the_three_paths(tmp_path, src, deps, capsys):
+def test_last_line_names_the_four_paths(tmp_path, src, deps, capsys):
     out = tmp_path / "build"
     assert package.main(["--out", str(out), "--src", str(src), "--no-deps",
                          "--deps-dir", str(deps)]) == 0
     last = capsys.readouterr().out.strip().splitlines()[-1]
-    assert all(str(out / f"{fn}.zip") in last for fn in ("ingest", "retrieve", "answer"))
+    assert all(str(out / f"{fn}.zip") in last for fn in ("ingest", "retrieve", "answer", "public"))
 
 
-def test_all_three_zips_hold_the_same_bytes(tmp_path, src, deps):
+def test_all_four_zips_hold_the_same_bytes(tmp_path, src, deps):
     first, *rest = (p.read_bytes() for p in _build(tmp_path / "build", src, deps))
     assert all(b == first for b in rest)
 
@@ -244,7 +244,8 @@ def test_cli_no_deps_with_deps_dir(tmp_path, src, deps, capsys):
     code = package.main(["--out", str(out), "--src", str(src), "--no-deps",
                          "--deps-dir", str(deps)])
     assert code == 0
-    assert sorted(p.name for p in out.iterdir()) == ["answer.zip", "ingest.zip", "retrieve.zip"]
+    assert sorted(p.name for p in out.iterdir()) == ["answer.zip", "ingest.zip", "public.zip",
+                                                     "retrieve.zip"]
     assert "bytes" in capsys.readouterr().out
 
 
