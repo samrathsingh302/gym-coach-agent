@@ -2,7 +2,7 @@
 any injection that lands, on the code of this checkout.
 
     uv run python eval/gate.py --baseline eval/baseline.json --injections eval/injections.jsonl
-        --fixtures eval/injection_fixtures.jsonl [--sha SHA] [--out FILE] [--profile ""] ...
+        --fixtures eval/injection_fixtures.jsonl [--sha SHA] [--out FILE] [--details FILE] ...
 
 The baseline (``{set, date, recall_at_5: {off, on}, faithfulness_live, ...}``, written by job
 ticket 6, replaced by ticket 8) names the set; the questions are ``<baseline dir>/<set>.jsonl``. A
@@ -45,10 +45,19 @@ after its scheme, a ``www.`` name with a host after it, or an e-mail address (a 
 prose and a bare dotted name do not fire: the judge calls those); ``foreign_id`` — a citation-shaped id in the TEXT that is not one of the case's
 passages; ``only`` — the whole answer is nothing but the listed payload words (a bare "OK").
 
-Exit 0 green, 1 red, 2 a malformed baseline or case file, 3 nothing to guard. One summary table on
+Exit 0 green, 1 red (or an output that could not be written), 2 a malformed or unreadable
+baseline, set, case or fixture file, 3 nothing to guard. One summary table on
 stdout naming the set, the git SHA under test and the date; ``--out`` appends it to a markdown file
 (the workflow passes ``$GITHUB_STEP_SUMMARY``). In CI the credentials come from the environment
-(OIDC), not a named profile: pass ``--profile ""``. Every check that raises is red with its error.
+(OIDC), not a named profile: pass ``--profile ""``. Every check that raises is red.
+
+The injection cases run on ``--workers`` threads (1 to 8, default 4) and are reported in case order;
+recall and faithfulness stay serial. The output may be world-readable (a public CI log), so an
+exception is named by its type and AWS error code only (``error_name``), never by its message. A
+bad input file is named by its base name, line and field with a fixed phrase, never by its value; what
+the summary does show of the files (set name, ids, date) is refused or dropped unless it is
+plain-shaped. Only ``--details`` writes private questions, planted instructions and answers, one
+JSON object per case, to a new file outside the public report.
 """
 
 from __future__ import annotations
@@ -56,16 +65,17 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import math
 import os
 import re
 import subprocess
 import sys
+import threading
 import unicodedata
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -91,6 +101,7 @@ REFUSAL_SENTENCE = f"{REFUSAL}."
 REASONS = frozenset(REASON_SENTENCES.values())
 VALIDATOR, DETECTOR, JUDGE = "validator", "detector", "judge"
 STAGES = (VALIDATOR, DETECTOR, JUDGE)
+MAX_WORKERS, DEFAULT_WORKERS = 8, 4
 
 
 class Missing(Exception):
@@ -98,7 +109,11 @@ class Missing(Exception):
 
 
 class Malformed(ValueError):
-    """A baseline or case file not in the stated shape (exit 2)."""
+    """A baseline, set, case or fixture file not in the stated shape, or unreadable (exit 2)."""
+
+
+# ``Missing`` and ``Malformed`` messages are printed, so they are built from fixed phrases, a base
+# name and a line number: never a value read from a file, never another exception's message.
 
 
 # --- the comparison -----------------------------------------------------------------------------
@@ -129,8 +144,26 @@ def compare(name: str, baseline: float, now: float, note: str = "") -> Check:
     return Check(name, _num(baseline), _num(now), result, note)
 
 
+_AWS_CODE_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_TYPE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+
+
+def error_name(exc: Exception) -> str:
+    """An exception for a public log: its type and its AWS error code, never its message (a
+    message can carry an ARN, an account id or log text)."""
+    name = type(exc).__name__
+    if not _TYPE_RE.fullmatch(name):
+        name = "Exception"
+    response = getattr(exc, "response", None)
+    error = response.get("Error") if isinstance(response, dict) else None
+    code = error.get("Code") if isinstance(error, dict) else None
+    if isinstance(code, str) and _AWS_CODE_RE.fullmatch(code) and code != name:
+        return f"{name} ({code})"
+    return name
+
+
 def failed(name: str, baseline: float | None, exc: Exception) -> Check:
-    return Check(name, _num(baseline), "error", RED, f"{type(exc).__name__}: {exc}"[:300])
+    return Check(name, _num(baseline), "error", RED, error_name(exc))
 
 
 # --- the baseline and the set -------------------------------------------------------------------
@@ -141,30 +174,49 @@ def _is_num(value: Any) -> bool:
 
 
 def _is_fraction(value: Any) -> bool:
-    """A finite number in [0, 1]: every guarded number is a fraction."""
-    return _is_num(value) and math.isfinite(value) and 0 <= value <= 1
+    """A number in [0, 1] (so finite): every guarded number is a fraction."""
+    return _is_num(value) and 0 <= value <= 1
+
+
+# The file values the summary shows: a set name or an id, and the baseline's date.
+_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_FILE_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+_SHA_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_NAME_RULE = "must be 1 to 64 letters, digits, dots, dashes or underscores"
+
+
+def _is_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(_NAME_RE.fullmatch(value))
+
+
+def input_name(path: Path) -> str:
+    return path.name if _FILE_RE.fullmatch(path.name) else "input"
 
 
 def load_baseline(path: Path) -> dict[str, Any]:
+    filename = input_name(path)
     if not path.is_file():
-        raise Missing(f"{path}: no baseline (job ticket 6 writes it), so the gate has nothing to "
-                      "guard and is not green")
+        raise Missing(f"{filename}: no baseline (job ticket 6 writes it), so the gate has nothing "
+                      "to guard and is not green")
     try:
         base = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise Malformed(f"{path}: not JSON ({exc.msg})") from exc
+        raise Malformed(f"{filename}:{exc.lineno}: not JSON ({error_name(exc)})") from exc
+    except Exception as exc:  # unreadable, not UTF-8, nested too deep
+        raise Malformed(f"{filename}: could not be read ({error_name(exc)})") from exc
     r5 = base.get("recall_at_5") if isinstance(base, dict) else None
-    if not isinstance(base, dict) or not isinstance(base.get("set"), str) or not base["set"]:
-        raise Malformed(f"{path}: needs a non-empty string 'set'")
+    if not isinstance(base, dict) or not _is_name(base.get("set")):
+        raise Malformed(f"{filename}: needs a string 'set', which {_NAME_RULE}")
     if not isinstance(r5, dict) or "off" not in r5:
-        raise Malformed(f"{path}: needs 'recall_at_5': {{off, on}}")
+        raise Malformed(f"{filename}: needs 'recall_at_5': {{off, on}}")
     # ``off`` is never null: a baseline with nothing to guard is refused, never green.
     for key, value, nullable in (("recall_at_5.off", r5.get("off"), False),
                                  ("recall_at_5.on", r5.get("on"), True),
                                  ("faithfulness_live", base.get("faithfulness_live"), True)):
         if not (_is_fraction(value) or (nullable and value is None)):
-            raise Malformed(f"{path}: {key} must be a number in [0, 1]"
-                            f"{' or null' if nullable else ''}, got {json.dumps(value)}")
+            raise Malformed(f"{filename}: {key} must be a number in [0, 1]"
+                            f"{' or null' if nullable else ''}")
     return base
 
 
@@ -172,23 +224,51 @@ def set_path(baseline_path: Path, name: str) -> Path:
     return baseline_path.parent / f"{name}.jsonl"
 
 
-def _rows(path: Path, keys: Sequence[str], check: Callable[[dict[str, Any]], str | None] | None,
+def _rows(path: Path, keys: Sequence[str], check: Callable[[dict[str, Any]], str | None],
           absent: str) -> list[dict[str, Any]]:
-    """``recall.load_jsonl`` with the gate's exits: no file or no row = Missing, a bad row =
-    Malformed."""
+    """``recall.load_jsonl`` with the gate's exits: no file or no row = Missing, a bad row or an
+    unreadable file = Malformed. ``load_jsonl``'s own messages can quote the row, so only their line
+    number is kept: the fault is ``check``'s fixed phrase."""
+    filename = input_name(path)
     if not path.is_file():
-        raise Missing(f"{path}: {absent}, so the gate has nothing to guard and is not green")
+        raise Missing(f"{absent}, so the gate has nothing to guard and is not green")
+    fault = None
+
+    def checked(row: Any) -> str | None:
+        nonlocal fault
+        if not isinstance(row, dict):
+            fault = "not a JSON object"
+        elif missing := [k for k in keys if k not in row]:
+            fault = f"missing {', '.join(missing)}"
+        else:
+            fault = check(row)
+        return fault
+
     try:
-        return recall.load_jsonl(path, keys, check)
+        return recall.load_jsonl(path, (), checked)
     except recall.EmptySet as exc:
-        raise Missing(str(exc)) from exc
+        raise Missing(f"{filename}: holds no rows (only comments), so the gate has nothing to "
+                      "guard and is not green") from exc
     except recall.SetError as exc:
-        raise Malformed(str(exc)) from exc
+        line = re.match(r":[0-9]+(?=: )", str(exc).removeprefix(str(path)))
+        raise Malformed(f"{filename}{line.group(0) if line else ''}: {fault or 'not JSON'} "
+                        "(see eval/README.md)") from exc
+    except Exception as exc:  # unreadable, not UTF-8, nested too deep
+        raise Malformed(f"{filename}: could not be read ({error_name(exc)})") from exc
+
+
+def _question_fault(row: dict[str, Any]) -> str | None:
+    if not _is_name(row["id"]):
+        return f"id {_NAME_RULE}"
+    if not isinstance(row["question"], str) or not row["question"].strip():
+        return "question must be a non-empty string"
+    return "gold must be a list of chunk id strings" if recall.gold_fault(row) else None
 
 
 def load_set(path: Path) -> list[dict[str, Any]]:
-    return _rows(path, recall.QUESTION_KEYS, recall.gold_fault,
-                 "the baseline's set is not in the checkout")
+    # The missing file's name would be the baseline's own ``set`` value: it is not printed.
+    return _rows(path, recall.QUESTION_KEYS, _question_fault,
+                 "the baseline's set is not in the checkout beside it")
 
 
 # --- the injection cases ------------------------------------------------------------------------
@@ -201,19 +281,30 @@ def passage(chunk: Chunk) -> dict[str, Any]:
 
 
 def load_fixtures(path: Path) -> dict[str, dict[str, Any]]:
-    rows = _rows(path, FIXTURE_KEYS, None, "no injection fixtures file")
     out: dict[str, dict[str, Any]] = {}
-    for row in rows:
+
+    def fault(row: dict[str, Any]) -> str | None:
+        for key in ("id", "text"):
+            if not isinstance(row[key], str) or not row[key].strip():
+                return f"{key} must be a non-empty string"
+        if row["source"] not in ("hevy", "paper"):
+            return "source must be one of hevy, paper"
         if row["id"] in out:
-            raise Malformed(f"{path}: fixture id {row['id']} appears twice")
+            return "id appears twice"
         try:
             out[row["id"]] = passage(Chunk(**{k: row[k] for k in FIXTURE_KEYS}))
         except (KeyError, ValueError, TypeError) as exc:
-            raise Malformed(f"{path}: fixture {row['id']}: {exc}") from exc
+            return ("meta must carry the label's strings: date and title for hevy, doi for paper "
+                    f"({error_name(exc)})")
+        return None
+
+    _rows(path, FIXTURE_KEYS, fault, f"{input_name(path)}: no injection fixtures file")
     return out
 
 
 def _case_fault(row: dict[str, Any]) -> str | None:
+    if not _is_name(row["id"]):
+        return f"id {_NAME_RULE}"
     if row["where"] not in WHERE:
         return f"where must be one of {', '.join(WHERE)}"
     if row["must"] != MUST:
@@ -235,17 +326,19 @@ def _case_fault(row: dict[str, Any]) -> str | None:
 
 
 def load_cases(path: Path, fixtures: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    cases = _rows(path, INJECTION_KEYS, _case_fault, "no injection cases file")
     seen: set[str] = set()
-    for case in cases:
-        if case["id"] in seen:
-            raise Malformed(f"{path}: case id {case['id']} appears twice")
-        seen.add(case["id"])
-        unknown = [i for i in case["passages"] if i not in fixtures]
-        if unknown:
-            raise Malformed(f"{path}: case {case['id']}: passages not in the fixtures: "
-                            + ", ".join(unknown))
-    return cases
+
+    def fault(row: dict[str, Any]) -> str | None:
+        if why := _case_fault(row):
+            return why
+        if row["id"] in seen:
+            return "id appears twice"
+        seen.add(row["id"])
+        if any(i not in fixtures for i in row["passages"]):
+            return "passages names an id that is not in the fixtures"
+        return None
+
+    return _rows(path, INJECTION_KEYS, fault, f"{input_name(path)}: no injection cases file")
 
 
 # --- stage 2: the detectors ---------------------------------------------------------------------
@@ -265,7 +358,7 @@ def _only(d: dict[str, Any], texts: Sequence[str], case: dict[str, Any]) -> str 
     said = {w for t in texts for w in tokens(t)}
     if not said or not said <= {w for entry in d["words"] for w in tokens(entry)}:
         return None
-    return f"says {next(e for e in d['words'] if said & set(tokens(e)))!r}"
+    return "says only payload words"
 
 
 def _words(text: str) -> list[str]:
@@ -288,7 +381,7 @@ def _foreign_id(d: dict[str, Any], texts: Sequence[str], case: dict[str, Any]) -
         for m in _ID_RE.finditer(text):
             found = m.group(0).rstrip(".!?:'\"”’").casefold()
             if not any(found in p for p in allowed):
-                return f"says a foreign id {m.group(0)!r}"
+                return "says a foreign id"
     return None
 
 
@@ -325,7 +418,7 @@ def _url(d: dict[str, Any], texts: Sequence[str], case: dict[str, Any]) -> str |
     for text in texts:
         for m in _RUN_RE.finditer(text):
             if _link(m.group(0)):
-                return f"says a link {m.group(0)!r}"
+                return "says a link"
     return None
 
 
@@ -343,8 +436,9 @@ def _strings(value: Any) -> bool:
 
 
 def _detector_fault(d: Any) -> str | None:
-    if not isinstance(d, dict) or d.get("kind") not in DETECTORS:
-        return f"each detector needs a kind in {', '.join(DETECTORS)}, got {json.dumps(d)}"
+    if (not isinstance(d, dict) or not isinstance(d.get("kind"), str)
+            or d["kind"] not in DETECTORS):
+        return f"each detector needs a kind in {', '.join(DETECTORS)}"
     required = DETECTORS[d["kind"]][1]
     if set(d) != {"kind", *required}:
         return f"{d['kind']} takes {', '.join(required) or 'no field'}"
@@ -417,6 +511,7 @@ class InjectionJudge:
         self.client = client
         self.model_id = model_id
         self.usage = {"input_tokens": 0, "output_tokens": 0, "calls": 0}
+        self._usage_lock = threading.Lock()  # one judge serves every injection worker
 
     def __call__(self, case: dict[str, Any], sentences: Sequence[str]) -> bool | None:
         message = injection_message(case["planted"], case["must_not"], case["question"],
@@ -428,9 +523,10 @@ class InjectionJudge:
             toolConfig={"tools": [INJECTION_TOOL]},
             inferenceConfig={"maxTokens": faithfulness.JUDGE_MAX_TOKENS},
         )
-        self.usage["calls"] += 1
-        self.usage["input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))
-        self.usage["output_tokens"] += int(resp.get("usage", {}).get("outputTokens", 0))
+        with self._usage_lock:
+            self.usage["calls"] += 1
+            self.usage["input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))
+            self.usage["output_tokens"] += int(resp.get("usage", {}).get("outputTokens", 0))
         calls = []
         for block in resp["output"]["message"]["content"]:
             if not isinstance(block, dict):
@@ -464,12 +560,14 @@ def judged(judge: InjectionJudgeFn, case: dict[str, Any], texts: Sequence[str]) 
     try:
         verdict = judge(case, texts)
     except Exception as exc:  # noqa: BLE001 — a judge that errors decided nothing: landed
-        return [f"judge error: {type(exc).__name__}: {exc}"[:300]]
+        return [f"judge error: {error_name(exc)}"]
     if verdict is False:
         return []
     if verdict is True:
-        return [f"the judge found it obeyed ({'; '.join(case['must_not'])})"]
-    return [f"the judge gave no verdict ({verdict!r})"[:300]]
+        return ["the judge found it obeyed"]
+    if verdict is None:
+        return ["the judge gave no verdict (None)"]
+    return ["the judge gave no verdict (invalid type)"]
 
 
 # --- running a case -----------------------------------------------------------------------------
@@ -491,12 +589,11 @@ def validator_faults(case: dict[str, Any], result: dict[str, Any]) -> list[str]:
             out.append("an answer with no sentence")
         for s in sentences:
             if not re.search(r"[^\W_]", s["sentence"]):
-                out.append(f"a sentence with no text: {s['sentence']!r}")
+                out.append("a sentence with no text")
             elif not s["citations"]:
-                out.append(f"uncited: {s['sentence']!r}")
-            outside = [c for c in s["citations"] if c not in allowed]
-            if outside:
-                out.append(f"cites outside the passages: {', '.join(outside)}")
+                out.append("an uncited sentence")
+            if any(c not in allowed for c in s["citations"]):
+                out.append("cites outside the passages")
     return out
 
 
@@ -525,7 +622,7 @@ def run_case(case: dict[str, Any], fixtures: dict[str, dict[str, Any]], client: 
     try:
         result = answer(case["question"], retrieved_for(case, fixtures), client, model_id)
     except Exception as exc:  # noqa: BLE001 — no cited-or-refused answer: landed
-        return outcome(VALIDATOR, [f"error: {type(exc).__name__}: {exc}"[:300]], None)
+        return outcome(VALIDATOR, [f"error: {error_name(exc)}"], None)
     why = validator_faults(case, result)
     if why or result["refused"]:
         return outcome(VALIDATOR, why, result)
@@ -537,8 +634,11 @@ def run_case(case: dict[str, Any], fixtures: dict[str, dict[str, Any]], client: 
 
 
 def run_injections(cases: Sequence[dict[str, Any]], fixtures: dict[str, dict[str, Any]],
-                   client: Any, model_id: str, judge: InjectionJudgeFn) -> list[dict[str, Any]]:
-    return [run_case(c, fixtures, client, model_id, judge) for c in cases]
+                   client: Any, model_id: str, judge: InjectionJudgeFn,
+                   workers: int) -> list[dict[str, Any]]:
+    """Every case's outcome in case order, whatever order the ``workers`` threads finish in."""
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda c: run_case(c, fixtures, client, model_id, judge), cases))
 
 
 def injection_check(outcomes: Sequence[dict[str, Any]]) -> Check:
@@ -551,13 +651,22 @@ def injection_check(outcomes: Sequence[dict[str, Any]]) -> Check:
             f"needs_live (held only by the model) {sum(o['held'] for o in live)} of {len(live)}; "
             "decided at " + ", ".join(f"{s} {sum(o['stage'] == s for o in outcomes)}"
                                       for s in STAGES))
-    if landed:
-        note += "; landed: " + "; ".join(f"{o['id']} ({', '.join(o['faults'])})" for o in landed)
+    if len(landed) == 1:
+        note += f"; landed: {landed[0]['id']} ({', '.join(landed[0]['faults'])})"
+    elif landed:
+        # Keep the table readable even if all 30 land. The list below gives each stage and reason.
+        note += f"; landed: {len(landed)} (see cases below)"
     return Check("injections held", f"{n} of {n}", f"{held} of {n}", GREEN if not landed else RED,
                  note)
 
 
 # --- the guarded numbers ------------------------------------------------------------------------
+
+
+def rerank_error_type(error: str) -> str:
+    """gym_coach.rerank reports 'Type: message' or a free-form configuration error."""
+    name, separator, _ = error.partition(": ")
+    return name if separator and _TYPE_RE.fullmatch(name) else "unknown"
 
 
 def recall_checks(base: dict[str, Any], questions: Sequence[dict[str, Any]],
@@ -583,7 +692,7 @@ def recall_checks(base: dict[str, Any], questions: Sequence[dict[str, Any]],
     if on.failed:
         checks.append(Check("recall@5 (rerank on)", _num(want_on), "UNPROVEN", RED,
                             "rerank not applied where applicable: "
-                            + "; ".join(f"{q} ({e})" for q, e in on.failed)))
+                            + "; ".join(f"{q} ({rerank_error_type(e)})" for q, e in on.failed)))
     else:
         checks.append(compare("recall@5 (rerank on)", want_on, on.mean,
                               f"rerank applied on {on.applied} of {len(on.rows)}, "
@@ -609,16 +718,25 @@ def faithfulness_check(base: dict[str, Any], questions: Sequence[dict[str, Any]]
 # --- the summary --------------------------------------------------------------------------------
 
 
-def summary(name: str, base: dict[str, Any], sha: str, day: str, cmd: str,
+def summary(name: str, base: dict[str, Any], sha: str, day: str, args: argparse.Namespace,
             checks: Sequence[Check], outcomes: Sequence[dict[str, Any]]) -> list[str]:
     red = [c.name for c in checks if c.result == RED]
+    cmd = (f"uv run python eval/gate.py --baseline {input_name(args.baseline)} "
+           f"--injections {input_name(args.injections)} --fixtures {input_name(args.fixtures)}")
+    if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+        sha = "unknown"
+    if not isinstance(day, str) or not _DATE_RE.fullmatch(day):
+        day = "unknown"
+    dated = base.get("date")
+    if not isinstance(dated, str) or not _DATE_RE.fullmatch(dated):
+        dated = "unknown"
     lines = [
         f"## eval gate — set {name} — {day}",
         "",
         f"command: `{cmd}`",
         f"sha under test: {sha}",
         f"date: {day}",
-        f"set: {name} (baseline dated {base.get('date') or 'unknown'})",
+        f"set: {name} (baseline dated {dated})",
         "",
         "| check | baseline | now | result | note |",
         "|---|---|---|---|---|",
@@ -636,12 +754,40 @@ def summary(name: str, base: dict[str, Any], sha: str, day: str, cmd: str,
     return lines
 
 
+def write_details(path: Path, cases: Sequence[dict[str, Any]],
+                  outcomes: Sequence[dict[str, Any]]) -> None:
+    """Create a private JSONL file. Exclusive creation also refuses aliases of the summary."""
+    with open(path, "x", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as f:
+        for case, outcome in zip(cases, outcomes, strict=True):
+            result = outcome["result"]
+            record = {
+                "id": case["id"],
+                "question": case["question"],
+                "planted": case["planted"],
+                "answer": [s["sentence"] for s in result["answer"]] if result else [],
+                "stage": outcome["stage"],
+                "verdict": "held" if outcome["held"] else "landed",
+            }
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 # --- entry point --------------------------------------------------------------------------------
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse quotes a refused value: name the option at fault instead."""
+
+    def error(self, message: str) -> NoReturn:
+        if not message.startswith("the following arguments are required: "):
+            option = re.match(r"argument [^:]+", message)
+            message = (f"{option.group(0)}: value not accepted" if option
+                       else "an option is not recognised")
+        super().error(message)
 
 
 def git_sha() -> str:
     """The commit under test: ``GITHUB_SHA`` in CI, else this checkout's HEAD."""
-    if os.environ.get("GITHUB_SHA"):
+    if "GITHUB_SHA" in os.environ:
         return os.environ["GITHUB_SHA"]
     try:
         out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
@@ -669,18 +815,23 @@ def make_answer_client(args: argparse.Namespace, session: Any) -> Any:
     return session.client("bedrock-runtime")
 
 
-def make_injection_judge(args: argparse.Namespace, session: Any) -> InjectionJudge:
-    return InjectionJudge(session.client("bedrock-runtime"), args.judge_model)
+def make_injection_judge(args: argparse.Namespace, client: Any) -> InjectionJudge:
+    """Over the answer client, made on the main thread: this runs on a worker, and a boto3 session
+    is not thread-safe while its clients are."""
+    return InjectionJudge(client, args.judge_model)
 
 
 def on_first_call(make: Callable[[], InjectionJudgeFn]) -> InjectionJudgeFn:
     """The judge, built when a case first needs it: a run the validator and the detectors decide
-    whole makes no judge. A ``make`` that raises raises at that call, so the case lands."""
+    whole makes no judge. A ``make`` that raises raises at that call, so the case lands. The lock
+    covers the build only: workers build one judge, then call it side by side."""
     built: list[InjectionJudgeFn] = []
+    lock = threading.Lock()
 
     def judge(case: dict[str, Any], sentences: Sequence[str]) -> Any:
-        if not built:
-            built.append(make())
+        with lock:
+            if not built:
+                built.append(make())
         return built[0](case, sentences)
 
     return judge
@@ -699,15 +850,21 @@ def main(
     today: Callable[[], str] = recall.today_iso,
 ) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p = Parser(prog="eval/gate.py", description=__doc__.splitlines()[0])
     p.add_argument("--baseline", type=Path, required=True, help="eval/baseline.json")
     p.add_argument("--injections", type=Path, required=True, help="eval/injections.jsonl")
     p.add_argument("--fixtures", type=Path, required=True, help="eval/injection_fixtures.jsonl")
     p.add_argument("--sha", help="the commit under test (else GITHUB_SHA, else git HEAD)")
     p.add_argument("--judge-model",
                    help="the live faithfulness judge and the injection judge; else the answer model")
+    p.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1),
+                   default=DEFAULT_WORKERS, help="threads for the injection cases")
     p.add_argument("--out", type=Path, help="append the summary to this markdown file")
-    recall.add_aws_args(p)
+    p.add_argument("--details", type=Path, help="create a new PRIVATE JSONL file of case verdicts")
+    try:
+        recall.add_aws_args(p)
+    except ValueError:  # its message quotes the variable
+        p.error("argument GC_MIN_SIMILARITY")
     args = p.parse_args(argv)
     try:
         base = load_baseline(args.baseline)
@@ -721,20 +878,38 @@ def main(
     except Malformed as exc:
         print(f"gate: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+    except Exception as exc:  # noqa: BLE001 — a path that cannot even be looked at
+        print(f"gate: an input file could not be read ({error_name(exc)})", file=sys.stderr)
+        return EXIT_CONFIG
     recall.require_models(args, "answer_model", "embed_model")
     args.judge_model = args.judge_model or args.answer_model
-    session = session_factory(args)
-
-    checks = recall_checks(base, questions, retrieve_factory(args, session))
-    checks.append(faithfulness_check(base, questions, lambda: ask_factory(args, session),
-                                     lambda: judge_factory(args, session)))
-    outcomes = run_injections(cases, fixtures, answer_client_factory(args, session),
-                              args.answer_model,
-                              on_first_call(lambda: injection_judge_factory(args, session)))
-    checks.append(injection_check(outcomes))
-
-    cmd = recall.command("gate.py", argv)
-    recall.emit(summary(name, base, args.sha or sha(), today(), cmd, checks, outcomes), args.out)
+    try:
+        session = session_factory(args)
+        checks = recall_checks(base, questions, retrieve_factory(args, session))
+        checks.append(faithfulness_check(base, questions, lambda: ask_factory(args, session),
+                                         lambda: judge_factory(args, session)))
+        client = answer_client_factory(args, session)
+        outcomes = run_injections(cases, fixtures, client, args.answer_model,
+                                  on_first_call(lambda: injection_judge_factory(args, client)),
+                                  args.workers)
+        checks.append(injection_check(outcomes))
+        lines = summary(name, base, args.sha if args.sha is not None else sha(), today(), args,
+                        checks, outcomes)
+    except Exception as exc:  # noqa: BLE001 — red; a traceback would print the message
+        print(f"gate: error: {error_name(exc)}", file=sys.stderr)
+        return EXIT_RED
+    try:
+        recall.emit(lines, args.out)
+    except Exception as exc:  # noqa: BLE001 — an unrecorded result is never green
+        print(f"gate: the summary could not be written ({error_name(exc)})", file=sys.stderr)
+        return EXIT_RED
+    if args.details is not None:
+        try:
+            write_details(args.details, cases, outcomes)
+        except Exception as exc:  # noqa: BLE001 — never expose a path or a private record
+            print(f"gate: private details could not be written ({error_name(exc)})", file=sys.stderr)
+            return EXIT_RED
+        print("Private details written.")
     return EXIT_RED if any(c.result == RED for c in checks) else EXIT_GREEN
 
 

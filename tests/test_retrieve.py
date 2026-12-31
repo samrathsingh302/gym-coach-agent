@@ -187,7 +187,7 @@ def test_the_plan_resolves_last_12_weeks_and_an_exercise_against_london_today():
     assert "2026-11-24" in call["system"][0]["text"]
     assert call["toolConfig"]["tools"][0]["toolSpec"]["name"] == PLAN_TOOL_NAME
     assert "toolChoice" not in call["toolConfig"]  # no forcing (plan clause f)
-    assert call["inferenceConfig"]["temperature"] == 0
+    assert call["inferenceConfig"] == {"maxTokens": 300, "temperature": 0}
     sent = call["messages"][0]["content"][0]["text"]
     assert "\nincline bench press dumbbell\nlat pulldown cable\n</logged_lifts>" in sent
     assert "What did my incline press do over the last 12 weeks?" in sent

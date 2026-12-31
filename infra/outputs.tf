@@ -35,3 +35,8 @@ output "answer_function" {
   description = "Answer Lambda name (behind function_url)."
   value       = aws_lambda_function.answer.function_name
 }
+
+output "ci_role_arn" {
+  description = "Role GitHub Actions assumes for the eval gate (repository variable AWS_ROLE_ARN)."
+  value       = aws_iam_role.ci.arn
+}
