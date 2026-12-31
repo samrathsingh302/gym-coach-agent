@@ -7,6 +7,7 @@ The file is read once per warm container and re-read only when its ETag changes.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from itertools import pairwise
 from typing import Any
 
@@ -34,6 +35,11 @@ def load_sessions(bucket: str, client: Any) -> list[Chunk]:
     chunks = parse_chunks_jsonl(resp["Body"].read().decode("utf-8"))
     _CACHE[(bucket, key)] = (resp.get("ETag", etag), chunks)
     return chunks
+
+
+def lift_names(sessions: list[Chunk]) -> list[str]:
+    """Every distinct lift name logged in ``sessions``, sorted."""
+    return sorted({name for s in sessions for name in s.meta.get("exercises", [])})
 
 
 def _singular(word: str) -> str:
@@ -72,10 +78,12 @@ def select(
     until: str | None = None,
     exercise: str | None = None,
     limit: int = DEFAULT_LIMIT,
+    lifts: Collection[str] | None = None,
 ) -> list[Chunk]:
     """Sessions in ``[since, until]`` (inclusive ``YYYY-MM-DD``, either open) that hold an
     exercise whose name holds every word of ``exercise`` (``_is_lift``); newest first, at most
-    ``limit``. Ties on a date keep a stable order by chunk id."""
+    ``limit``. Ties on a date keep a stable order by chunk id. ``lifts``, when not None, replaces
+    ``exercise``: a session must hold one of those exact logged names, so ``[]`` selects nothing."""
     lo = epoch_days(since) if since else None
     hi = epoch_days(until) if until else None
     asked = _words(exercise) if exercise else []
@@ -84,7 +92,11 @@ def select(
         day = int(s.meta["date_epoch_days"])
         if (lo is not None and day < lo) or (hi is not None and day > hi):
             continue
-        if asked and not any(_is_lift(asked, name) for name in s.meta.get("exercises", [])):
+        names = s.meta.get("exercises", [])
+        if lifts is not None:
+            if not any(name in lifts for name in names):
+                continue
+        elif asked and not any(_is_lift(asked, name) for name in names):
             continue
         picked.append(s)
     picked.sort(key=lambda s: s.id)

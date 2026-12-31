@@ -109,6 +109,20 @@ def test_the_words_must_all_be_in_one_lift_never_across_two_of_a_session():
     assert history.select(s, exercise="shrug chest") == []
 
 
+def test_chosen_lifts_select_by_exact_name_and_replace_the_word_match():
+    curl, wrist = "preacher curl barbell", "behind the back bicep wrist curl barbell"
+    a, b, c = (session(i, TODAY - timedelta(days=i), names)
+               for i, names in enumerate([[curl], [wrist], ["squat barbell", curl]]))
+    s = [a, b, c]
+    assert history.select(s, exercise="barbell bicep curl") == [b]  # what words alone get wrong
+    assert history.select(s, exercise="barbell bicep curl", lifts=[]) == []
+    assert history.select(s, lifts=[curl]) == [a, c]
+    assert history.select(s, lifts=[wrist, "squat barbell"]) == [b, c]  # either lift
+    assert history.select(s, lifts=["curl"]) == [] == history.select(s, lifts=["Preacher Curl"])
+    assert history.select(s, until=(TODAY - timedelta(days=1)).isoformat(), lifts=[curl]) == [c]
+    assert history.lift_names(s) == [wrist, curl, "squat barbell"]
+
+
 def test_load_sessions_reads_the_jsonl_once_per_etag():
     chunks = twelve_week_sessions()
     s3 = _s3(chunks)

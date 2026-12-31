@@ -5,6 +5,10 @@ are dropped. A sentence left with no citation, or with no text once its citation
 reply of only ``[id]``), triggers ONE regeneration that names the offending sentences; if the
 second answer still has one, the answer flips to a refusal carrying the nearest passages.
 
+A ``coaching`` question whose passages hold a session AND a paper gets that second call for a first
+reply that refused as ``unsupported`` instead: the model is told what is there and asked to look
+again, under the same rules and the same check. Two model calls per answer at most, either way.
+
 The sentence unit: a line splits at ``;``, at `` — `` / `` – `` / `` - `` between clauses, and after
 ``. ! ?`` (with any closing quote, bracket or ``*`` and any trailing ``[id]`` groups) followed by
 whitespace, whatever the next character's case or script — except after the abbreviations
@@ -35,6 +39,7 @@ from gym_coach.prompts import (
     SYSTEM_PROMPT,
     regenerate_message,
     render_passages,
+    second_look_message,
 )
 
 MAX_TOKENS = 1500
@@ -149,6 +154,13 @@ def refusal_reason(text: str) -> str:
     return tag if tag in REASON_TAGS else "unsupported"
 
 
+def _worth_a_second_look(text: str, kind: str | None, passages: list[dict[str, Any]]) -> bool:
+    """A coaching refusal whose every reason tag is ``unsupported``, over a session and a paper."""
+    tags = {t.lower() for t in _REASON_RE.findall(text)}
+    return (kind == "coaching" and tags == {"unsupported"}
+            and {"hevy", "paper"} <= {p["source"] for p in passages})
+
+
 def _brief(p: dict[str, Any]) -> dict[str, Any]:
     return {"id": p["id"], "label": p["label"], "snippet": p["snippet"][:SNIPPET_CHARS]}
 
@@ -229,6 +241,12 @@ def answer(
         text = _converse(client, model_id, messages, usage)
         sentences, uncited = parse_answer(text, by_id)
         if is_refusal(text):
+            if attempt == 1 and _worth_a_second_look(text, kind, passages):
+                messages += [
+                    {"role": "assistant", "content": [{"text": text}]},
+                    {"role": "user", "content": [{"text": second_look_message(passages)}]},
+                ]
+                continue
             # Signalled, never narrated: only the refusal and the tag's fixed sentence are kept.
             named = [by_id[i] for s in sentences for i in s["citations"]]
             nearest = list({p["id"]: p for p in named}.values()) or passages[:NEAREST]
