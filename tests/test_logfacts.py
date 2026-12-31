@@ -295,8 +295,9 @@ def test_the_days_the_heaviest_weight_went_up_are_listed_oldest_first():
         ("2026-01-05", 20.0, 9, log[0].id), ("2026-04-05", 25.0, 4, log[3].id),
         ("2026-06-05", 30.0, 3, log[5].id)]
     text = logfacts.as_text(shown(log, PRESS_N))
-    assert (f"  - 20 kg × 9 on 2026-01-05 [{log[0].id}]\n  - 25 kg × 4 on 2026-04-05 [{log[3].id}]"
-            f"\n  - 30 kg × 3 on 2026-06-05 [{log[5].id}]") in text
+    assert (f"  - first day at 20 kg or more: 2026-01-05 [{log[0].id}], with 20 kg × 9\n"
+            f"  - first day at 25 kg or more: 2026-04-05 [{log[3].id}], with 25 kg × 4\n"
+            f"  - first day at 30 kg or more: 2026-06-05 [{log[5].id}], with 30 kg × 3") in text
 
 
 def test_two_sessions_on_one_day_are_one_rise():
@@ -341,7 +342,8 @@ def test_a_rise_past_the_cap_is_a_passage_and_one_not_shown_keeps_only_its_date(
     assert {log[59].id, log[49].id} <= {p["id"] for p in out["passages"]}
     logfacts.cite_only(out["facts"], {log[49].id})
     assert [e["id"] for e in f["rises"]] == [None, log[49].id]
-    assert f"  - 20 kg × 8 on {log[59].meta['date']}\n" in logfacts.as_text(out["facts"])
+    assert (f"first day at 20 kg or more: {log[59].meta['date']}, with 20 kg × 8\n"
+            in logfacts.as_text(out["facts"]))
 
 
 # --- what was searched --------------------------------------------------------------------------
@@ -391,6 +393,21 @@ def test_tied_days_the_answer_left_out_are_added_with_their_citations():
                     f"{d[6]}.",
         "citations": i[3:7]}
     assert {c["id"] for c in out["citations"]} == set(i[:7])
+
+
+def test_days_that_are_cited_but_never_written_are_named():
+    log, got = tied(3)
+    d, i = [s.meta["date"] for s in log], [s.id for s in log]
+    out = said(got, f"The heaviest was 30 kg, on multiple dates [{i[0]}, {i[1]}, {i[2]}]. "
+                    f"You lifted 20 kg on 2026-01-02 [{log[3].id}].")
+    assert out["answer"][1] == {
+        "sentence": f"The 30 kg on {PRESS} was reached on {d[0]}, {d[1]} and {d[2]}.",
+        "citations": i[:3]}
+    assert len(out["answer"]) == 3
+    # One of its days, or a sentence with another weight, is no list of days.
+    for reply in (f"The heaviest was 30 kg [{i[0]}].",
+                  f"You also did 20 kg on some days [{i[0]}, {i[1]}, {i[2]}]."):
+        assert len(said(got, reply)["answer"]) == 1
 
 
 @pytest.mark.parametrize("dates", [
@@ -461,7 +478,7 @@ def test_all_tied_days_come_first_then_their_reps_and_the_oldest_can_be_cited():
     text = logfacts.as_text(got["facts"])
     days = ", ".join(f"{s.meta['date']} [{s.id}]" for s in log[:7])
     assert f"Heaviest weight: 30 kg, on 7 days:\n  - all 7 days: {days}\n" in text
-    heaviest = text.split("- Days the")[0]
+    heaviest = text.split("- Only for a question")[0]
     assert heaviest.count("× 12 on ") == 1 and heaviest.count("× 10 on ") == 1
     (f,) = retrieve({"question": "q", "kind": "history", "exercise": PRESS},
                     make_deps(long_log(20, set(range(1, 21)))))["facts"]["lifts"]

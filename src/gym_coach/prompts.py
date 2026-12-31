@@ -84,8 +84,10 @@ first or last date and last session from it, never from your own reading of the 
 leaves warm-up sets out, so it wins where a passage seems to differ. Only what it does not hold \
 comes from the session passages. Give only the facts that \
 answer the question, and cite the session id written beside each date you give. When a heaviest \
-weight was reached on several days, name every listed day, in one or two sentences; leave the reps \
-out unless they are asked for, and then keep each day with the reps of its own line. A date with \
+weight was reached on several days, write out every listed day, in one or two sentences, never \
+only "several dates"; leave the reps \
+out unless they are asked for, and then keep each day with the reps of its own line. Say when a \
+weight was first reached only if that is the question. A date with \
 no id beside it goes in a sentence that cites one of the ids of the same fact."""
 
 PLAN_TOOL_NAME = "query_plan"

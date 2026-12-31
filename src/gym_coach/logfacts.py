@@ -261,15 +261,18 @@ def as_text(facts: dict[str, Any]) -> str:
             lines.append("- Heaviest weight: none logged, body weight only")
         if f["rises"]:
             lines.append(
-                "- Days the least assistance so far went down, oldest first:" if assisted else
-                "- Days the heaviest weight so far went up, oldest first (the first day at N kg or "
-                "more is the first line here with N kg or more):")
+                "- Only for a question about when an assistance was first reached, the first day "
+                "at each new least assistance:" if assisted else
+                "- Only for a question about when a weight was first reached, the first day at each "
+                "new heaviest weight (for N kg or more, the first line here with N kg or more):")
             if f["earlier_rises"]:
                 n, kg = f["earlier_rises"], f["rises"][0]["weight_kg"]
                 lines.append(f"  - {n} earlier rise{'s' if n > 1 else ''}, all "
                              f"{'over' if assisted else 'under'} {_fmt(kg or 0)} kg, "
                              f"{'are' if n > 1 else 'is'} left out")
-            lines += [f"  - {_set_words(e, assisted)} on {_on(e)}" for e in f["rises"]]
+            lines += [f"  - first day at {_fmt(e['weight_kg'] or 0)} kg or "
+                      f"{'less' if assisted else 'more'}: {_on(e)}, with {_set_words(e, assisted)}"
+                      for e in f["rises"]]
         if f["best_e1rm"]:
             lines.append(f"- Best estimated 1RM (Epley): {_fmt(f['best_e1rm']['e1rm_kg'])} kg, "
                          f"from {_record_words(f['best_e1rm'], assisted)}")
@@ -313,10 +316,11 @@ def add_tied_days(
     facts: dict[str, Any], sentences: list[dict[str, Any]], shown: Collection[str]
 ) -> list[dict[str, Any]]:
     """``sentences`` plus one, for each lift whose heaviest weight is given with two or more of its
-    days but not all, that names the days left out. It follows the last sentence with one of those
-    days and cites their sessions. A day whose session is not in ``shown`` is said to be so; when
-    none of them is shown, the days the answer names are cited, and with none of those, nothing is
-    added."""
+    days but not all, that names the days left out. A sentence that gives the weight and cites two
+    or more of its days without writing them ("on multiple dates") counts too. The added sentence
+    follows the last one with one of those days and cites their sessions. A day whose session is
+    not in ``shown`` is said to be so; when none of them is shown, the days the answer names are
+    cited, and with none of those, nothing is added."""
     out = list(sentences)
     text = "\n".join(s["sentence"] for s in sentences)
     for f in facts["lifts"]:
@@ -325,9 +329,13 @@ def add_tied_days(
             ids.setdefault(e["date"], []).extend([e["id"]] if e["id"] in shown else [])
         named = [day for day in ids if _names_day(text, day)]
         left_out = [day for day in ids if day not in named]
-        if len(named) < 2 or not left_out:
-            continue
         weight_kg = f["heaviest"][0]["weight_kg"]
+        only_cited = [
+            i for i, s in enumerate(out)
+            if _gives_weight(s["sentence"], weight_kg)
+            and sum(not set(day_ids).isdisjoint(s["citations"]) for day_ids in ids.values()) > 1]
+        if not left_out or len(named) < 2 and not only_cited:
+            continue
         # With one lift, "your top weight" is as good as its number.
         if not (_gives_weight(text, weight_kg) or len(facts["lifts"]) == 1 and re.search(
                 r"heaviest|(?:top|max\w*|most|best) weight|least assistance", text,
@@ -340,9 +348,11 @@ def add_tied_days(
             f"{_fmt(weight_kg)} kg{' of assistance' if f['assisted'] else ''}")
         unseen = [day for day in left_out if not ids[day]]
         note = f" (session not shown here: {_listed(unseen)})" if unseen else ""
-        after = max(i for i, s in enumerate(out) if any(_names_day(s["sentence"], d) for d in named))
+        after = max([i for i, s in enumerate(out)
+                     if any(_names_day(s["sentence"], d) for d in named)] or only_cited)
+        same, also = ("The same ", "also ") if named else ("The ", "")
         out.insert(after + 1, {
-            "sentence": f"The same {weight} on {f['lift']} was also reached on "
+            "sentence": f"{same}{weight} on {f['lift']} was {also}reached on "
                         f"{_listed(left_out)}{note}.",
             "citations": cited})
     return out
