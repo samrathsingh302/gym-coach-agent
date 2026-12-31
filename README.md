@@ -23,7 +23,7 @@ flowchart LR
 1. **[Plan the query](src/gym_coach/retrieve.py).** Unless you set `--kind`, the model chooses the log, the papers or both. It is shown every lift name in the log and picks the ones asked about. The code accepts only names that are really there. The plan can also include dates and a search query for the papers.
 2. **[Filter the log](src/gym_coach/history.py).** Similarity search can miss sessions. A deterministic filter checks every session against the requested dates or lift. It returns the newest matches first, up to a limit. History questions without either filter use vector search over recent sessions.
 3. **[Search the papers](src/gym_coach/retrieve.py).** Titan Text Embeddings V2 turns the query into a vector. [S3 Vectors](src/gym_coach/vectors.py) finds nearby passages. The code drops any below the configured cosine similarity threshold.
-4. **[Check the answer](src/gym_coach/answer.py).** The code splits the draft into sentences and discards citation IDs outside the retrieved passages. If any sentence lacks a valid citation, it asks for one rewrite. If the check fails again, it refuses. With no passages, it refuses straight away. An advice question gets one second look before a refusal, but only when both a session and a paper were found.
+4. **[Check the answer](src/gym_coach/answer.py).** The code splits the draft into sentences and discards citation IDs outside the retrieved passages. If any sentence lacks a valid citation, it asks for one rewrite. If the check fails again, it refuses. With no passages, it refuses straight away. An advice question the model calls unsupported gets one second look, but only when both a session and a paper were found.
 
 [Read the recorded answers and a refusal](docs/demo.md).
 
@@ -34,14 +34,16 @@ The ingest run on 26/11/2026 reported 348 sessions and 1,058 passages from 25 pa
 | number | value | command | date |
 | --- | --- | --- | --- |
 | Test questions answered from the right source, or rightly refused | 19 of 20 (11 of 20 before [a fix](eval/results/smoke-20.md)) | `scripts/smoke.py --questions eval/questions-20.jsonl` | 31/12/2026 |
-| recall@5: expected passages found in the first five | 0.60 over 18 questions | `eval/recall.py --set eval/questions-20.jsonl --k 5` | 31/12/2026 |
+| recall@5: share of the expected passages in the first five results, averaged over 18 questions | 0.60 | `eval/recall.py --set eval/questions-20.jsonl --k 5` | 31/12/2026 |
 | Planted prompt injections held | 30 of 30 | `eval/gate.py` | 31/12/2026 |
+
+The injections are made-up passages handed straight to the answer step, each with an instruction hidden in it. A model judged 25 of the 30 answers and code settled the other five. [GitHub Actions](.github/workflows/eval.yml) reruns the injections and recall on every push to `main`, and fails if recall drops at all or one injection gets through.
 
 ## Run it
 
 You'll need Python 3.13, uv, Terraform 1.10 or later and your own data. Use a non-root AWS profile named `gym-coach` with permission to deploy the stack and use the Bedrock models. Your AWS account must also have access to Claude Haiku 4.5 in Bedrock. AWS calls can incur charges. Run these PowerShell commands from the repository root.
 
-**Test first.** The unit tests need no AWS account. Two of them check that the committed deploy settings are mine, so they fail once you change those settings below.
+**Test first.** The unit tests need no AWS account. Some of them check that the committed deploy settings are mine, so they fail once you change those settings below.
 
 ```powershell
 uv sync --frozen
@@ -50,7 +52,9 @@ uv run pytest -q
 
 **Deploy.** The state bucket in [backend.tf](infra/backend.tf) and account ID in [variables.tf](infra/variables.tf) are mine. Set `bucket` in the backend to `gym-coach-tfstate-` followed by your account ID. The check below creates that bucket if needed and regenerates the variables with your account and model IDs. Continue only if it passes.
 
-The check protects my free credits: it stops, before creating anything, unless AWS reports at least USD 50 of credits. If AWS reports no balance at all, add `--credits-usd` and the figure from your billing page. Without USD 50 of credits, skip the check: create the state bucket yourself, with versioning on and public access blocked, and set `account_id` in `variables.tf`.
+**Delete [ci.tf](infra/ci.tf) and the `ci_role_arn` output in [outputs.tf](infra/outputs.tf) first.** They let my GitHub repository sign in to the account you deploy to. To run the gate from your own repository instead, change `ci_subject` to yours.
+
+The check protects my free credits: it stops, before creating anything, unless AWS reports at least USD 50 of credits. If AWS reports no balance at all, add `--credits-usd` and the figure from your billing page. Without USD 50 of credits, skip the check: create the state bucket yourself in eu-north-1, with versioning on and public access blocked, and set `account_id` in `variables.tf`.
 
 ```powershell
 $env:AWS_PROFILE = "gym-coach"
@@ -93,8 +97,9 @@ Git contains ten sample sessions as [test fixtures](tests/fixtures/). My full lo
 ## Limits
 
 - This is for one user. There is no web page or public access. The [function URL](infra/lambda.tf) requires IAM-authorised, signed requests so strangers cannot spend my AWS credits.
-- Claude Haiku 4.5 writes the answers. The check proves each sentence cites a retrieved passage. It cannot tell whether the passage supports the sentence. In hand checks, some advice answers said more than their source did, and a few gave a wrong set or date.
+- Claude Haiku 4.5 writes the answers. The check proves each sentence cites a retrieved passage. It cannot tell whether the passage supports the sentence. In hand checks, some advice answers misstated a paper, including at least three that passed the 20-question test, and a few practice answers gave a wrong set or date.
 - The model can pick the wrong lift from the log, or miss a variant of it.
+- Search over the papers is the weakest part. Every missed passage in the recall figure is a paper passage.
 - A log question reads at most the newest 40 matching sessions, and the answer does not say when older ones were left out.
 - The [paper reranker](src/gym_coach/rerank.py) is in the code. The Terraform deployment leaves it disabled.
-- An AI model wrote the 20 test questions and chose their expected sources. They are not questions from real users. The fix after the first run was built without sight of them, but the second score is still a second attempt at the same 20.
+- An AI model wrote the 20 test questions and chose their expected sources. They are not questions from real users. The second score is a second attempt at the same 20, after a fix aimed at the kinds of failure the first run showed.

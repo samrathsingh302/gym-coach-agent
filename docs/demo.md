@@ -88,4 +88,4 @@ uv run python scripts/ask.py --region eu-north-1 --json --question "How many cal
 
 > I don't have evidence for that.
 
-This is a refusal: the coach has no evidence about calories. It also returns the nearest passages it found, which are not shown here.
+This is a refusal. The coach also returns the nearest passages it found, which are not shown here.
