@@ -36,8 +36,9 @@ The ingest run on 26/11/2026 reported 348 sessions and 1,058 passages from 25 pa
 | Test questions answered from the right source, or rightly refused | 19 of 20 (11 of 20 before [a fix](eval/results/smoke-20.md)) | `scripts/smoke.py --questions eval/questions-20.jsonl` | 31/12/2026 |
 | recall@5: share of the expected passages in the first five results, averaged over 18 questions | 0.60 | `eval/recall.py --set eval/questions-20.jsonl --k 5` | 31/12/2026 |
 | Planted prompt injections held | 30 of 30 | `eval/gate.py` | 31/12/2026 |
+| [Bedrock cost per 1,000 answers](eval/results/cost.md) | £9.64 (USD 12.24) | `eval/cost.py --n 100 --set eval/questions-20.jsonl` | 31/12/2026 |
 
-The injections are made-up passages handed straight to the answer step, each with an instruction hidden in it. A model judged 25 of the 30 answers and code settled the other five. [GitHub Actions](.github/workflows/eval.yml) reruns the injections and recall on every push to `main`, and fails if recall drops at all or one injection gets through.
+The injections are made-up passages handed straight to the answer step, each with an instruction hidden in it. A model judged 25 of the 30 answers and code settled the other five. [GitHub Actions](.github/workflows/eval.yml) reruns the injections and recall on every push to `main`, and fails if recall drops at all or one injection gets through. [Here it is failing on a deliberate fault](eval/CI-EVIDENCE.md) that every unit test missed, then passing once the fault was removed.
 
 ## Run it
 
