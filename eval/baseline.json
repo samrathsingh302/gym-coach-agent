@@ -1,0 +1,10 @@
+{
+  "set": "questions-20",
+  "date": "2026-12-31",
+  "recall_at_5": {
+    "off": 0.6009259259259259,
+    "on": null
+  },
+  "faithfulness_live": null,
+  "injections": null
+}

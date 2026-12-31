@@ -15,6 +15,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from threading import Barrier
 from urllib.parse import urlsplit
 
 import pytest
@@ -190,8 +191,7 @@ def test_the_terraform_read_uses_the_signing_profile(tmp_path, monkeypatch):
 
 
 def test_the_endpoint_region_defaults_to_eu_north_1(tmp_path, monkeypatch):
-    """Re-plan 26/11/2026: B1 runs in eu-north-1; the client and the smoke default to it (the
-    smoke's own default, not recall.py's)."""
+    """The client and the smoke harness both default to the deployment region."""
     monkeypatch.delenv("AWS_REGION", raising=False)
     p = ask.argparse.ArgumentParser()
     ask.add_endpoint_args(p)
@@ -407,6 +407,102 @@ def test_an_empty_set_exits_3_and_writes_nothing(tmp_path):
     rc = smoke.main(["--questions", str(path), "--out", str(out), "--baseline", str(base)],
                     asker_factory=fake_asker, retrieve_factory=fake_retrieve, today=lambda: DAY)
     assert rc == 3 and not out.exists() and not base.exists()
+
+
+def test_empty_parallel_smoke_prints_no_score_or_summary(tmp_path, capsys):
+    path = write_set(tmp_path, [])
+    out, summary = tmp_path / "private.md", tmp_path / "public.md"
+    assert smoke.main(["--questions", str(path), "--out", str(out), "--summary", str(summary),
+                       "--workers", "4"], asker_factory=fake_asker) == 3
+    assert capsys.readouterr().out == ""
+    assert not out.exists() and not summary.exists()
+
+
+@pytest.mark.parametrize("bad", ["-1", "0", "5"])
+def test_smoke_rejects_invalid_workers(tmp_path, bad):
+    with pytest.raises(SystemExit) as exc:
+        run_main(tmp_path, "--workers", bad)
+    assert exc.value.code == 2
+    assert not (tmp_path / "smoke-x.md").exists()
+
+
+def test_parallel_smoke_preserves_rows_and_both_verdicts(tmp_path):
+    questions = SET + [q("h2", "refuse", [], "broken", kind="history")]
+    path = write_set(tmp_path, questions)
+    out, summary = tmp_path / "full.md", tmp_path / "git" / "summary.md"
+    replies = {question: fake_asker(None)(question) for question in REPLIES}
+
+    def run_with(workers):
+        barrier = Barrier(workers, timeout=5)
+
+        def ask_one(question):
+            barrier.wait()  # all four requests must actually overlap in the parallel run
+            if question == "broken":
+                raise ask.AskError("failed request")
+            return replies[question]
+
+        rc = smoke.main(["--questions", str(path), "--workers", str(workers), "--out", str(out),
+                         "--summary", str(summary), "--require-pass", "2",
+                         "--baseline", str(tmp_path / "base.json")],
+                        asker_factory=lambda _: ask_one, retrieve_factory=fake_retrieve,
+                        today=lambda: DAY)
+        assert rc == 0
+        reports = [file.read_text(encoding="utf-8") for file in (out, summary)]
+        for report in reports:
+            assert "passed 2 of 4 (required 2): PASS" in report
+            assert f"set questions-x — {DAY}" in report
+        tables = [[line for line in report.splitlines() if line.startswith("| ")]
+                  for report in reports]
+        for table in tables:
+            assert [line.split(" | ")[0] for line in table[1:]] == ["| h1", "| e1", "| r1", "| h2"]
+        assert tables[1][0] == "| id | kind | expect | refused | tokens | latency ms | result | reason |"
+        for full, public in zip(tables[0][1:], tables[1][1:], strict=True):
+            cells = full.split(" | ")
+            assert public.split(" | ")[:-1] == [cells[i] for i in (0, 2, 3, 6, 7, 8, 9)]
+        assert tables[1][-1].endswith("| FAIL | request failed |")
+        return tables
+
+    assert run_with(4) == run_with(1)
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_summary_never_quotes_private_text(tmp_path, joined):
+    out = tmp_path / "private-folder" / "private report.md"
+    summary = tmp_path / "summary.md"
+    answer = cited_answer()
+    answer["answer"][0]["sentence"] = "DistinctiveClaim."
+    answer["citations"][0].update(label="DistinctiveLabel · WorkoutTitleXYZ",
+                                  snippet="SnippetXYZ")
+    refusal = medical_refusal()
+    refusal["nearest"][0].update(label="NearestLabelXYZ", snippet="NearestSnippetXYZ")
+    uncited = {**answer, "answer": [*answer["answer"], {"sentence": "UncitedXYZ.", "citations": []}]}
+    malformed = {**answer, "refused": "MalformedXYZ"}
+    replies = {"QuestionXYZ": answer, "uncited": uncited, "malformed": malformed,
+               "refusal": refusal}
+    questions = [q(k, "answer", [S1.id], text) for k, text in
+                 (("a", "QuestionXYZ"), ("b", "uncited"), ("c", "malformed"), ("d", "error"))]
+    questions.append(q("e", "refuse", [], "refusal"))
+
+    def ask_one(question):
+        if question == "error":
+            raise ask.AskError("HTTP 500 BodyXYZ")
+        return replies[question], 123
+
+    output_args = [f"--out={out}"] if joined else ["--out", str(out)]
+    rc = smoke.main(["--questions", str(write_set(tmp_path, questions)), *output_args,
+                     "--summary", str(summary), "--workers", "4"],
+                    asker_factory=lambda _: ask_one, retrieve_factory=fake_retrieve, today=lambda: DAY)
+    full, public = (p.read_text(encoding="utf-8") for p in (out, summary))
+    assert rc == 1 and "passed 2 of 5" in full and "passed 2 of 5" in public
+    assert "--out <private>" in next(s for s in public.splitlines() if s.startswith("command:"))
+    for private in ("DistinctiveClaim", "UncitedXYZ", "DistinctiveLabel", "WorkoutTitleXYZ",
+                    "NearestLabelXYZ", "BodyXYZ", "QuestionXYZ", "MalformedXYZ", out.name):
+        assert private in full and private not in public
+    for private in ("SnippetXYZ", "NearestSnippetXYZ", "private-folder", str(out), REFUSAL, S1.id):
+        assert private not in public
+    assert "| FAIL | uncited sentence |" in public
+    assert "| FAIL | request failed |" in public
+    assert "| c | coaching | answer | — |" in public
 
 
 # --- round 2: a refusal is a refusal and nothing else; malformed fields; the run's guards -------

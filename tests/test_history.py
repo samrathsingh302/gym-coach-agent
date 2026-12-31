@@ -5,8 +5,11 @@ from __future__ import annotations
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
+
 from gym_coach import history
 from gym_coach.chunk import sessions as chunk_sessions
+from gym_coach.models import normalise_exercise
 from tests.test_retrieve import BUCKET, TODAY, FakeS3, jsonl, session, twelve_week_sessions
 
 FX = Path(__file__).parent / "fixtures"
@@ -54,6 +57,70 @@ def test_incline_matches_incline_bench_press_dumbbell_in_the_real_sample():
     assert narrow and all("incline bench press dumbbell" in c.meta["exercises"] for c in narrow)
     assert len(narrow) < len(chunks)
     assert history.select(chunks, exercise="zercher squat") == []
+
+
+MATCHES = [
+    ("pullup", "Pull Up"),
+    ("pull-ups", "Pull Up"),
+    ("Pull Ups", "Pull Up (Weighted)"),
+    ("pull up", "Ring Pullups"),
+    ("pull-ups", "Ring Pullups"),
+    ("barbell squat", "Squat (Barbell)"),
+    ("squats", "Squat (Barbell)"),
+    ("incline press", "Incline Bench Press (Dumbbell)"),
+    ("incline dumbbell presses", "Incline Bench Press (Dumbbell)"),
+    ("machine lat pull downs", "Lat Pulldown (Machine)"),
+    ("skull crushers", "Skullcrusher (Barbell)"),
+    ("bicep curl", "Biceps Curl (Cable)"),
+    ("hamstring curl", "Nordic Hamstrings Curls"),
+    ("chest fly", "Seated Chest Flys (Cable)"),
+    ("chest flies", "Chest Fly (Machine)"),
+    ("lateral raise", "Super Rom Lateral Raises"),
+    ("cable crunches", "Cable Crunch"),
+]
+MISSES = [
+    ("zercher squat", "Squat (Barbell)"),  # a word in no lift name is never dropped
+    ("my squat", "Squat (Barbell)"),
+    ("dumbbell squat", "Squat (Barbell)"),
+    ("pull up", "Lat Pulldown (Machine)"),
+    ("pull up", "Push Up"),
+    ("press", "Preacher Curl (Barbell)"),
+    ("row", "Narrow Push Up"),  # whole words, not a substring
+    ("bench presses", "Bench Dip"),
+    ("chest press", "Chest Fly (Machine)"),
+]
+
+
+@pytest.mark.parametrize(("asked", "logged"), MATCHES)
+def test_a_lift_is_found_by_its_words(asked, logged):
+    s = [session(1, TODAY, ["zottman curl", normalise_exercise(logged)])]
+    assert history.select(s, exercise=asked) == s
+
+
+@pytest.mark.parametrize(("asked", "logged"), MISSES)
+def test_a_different_lift_is_not_found(asked, logged):
+    assert history.select([session(1, TODAY, [normalise_exercise(logged)])], exercise=asked) == []
+
+
+def test_the_words_must_all_be_in_one_lift_never_across_two_of_a_session():
+    s = [session(1, TODAY, ["incline shrug", "chest press machine", "squat barbell"])]
+    assert history.select(s, exercise="incline press") == []
+    assert history.select(s, exercise="barbell press") == []
+    assert history.select(s, exercise="shrug chest") == []
+
+
+def test_chosen_lifts_select_by_exact_name_and_replace_the_word_match():
+    curl, wrist = "preacher curl barbell", "behind the back bicep wrist curl barbell"
+    a, b, c = (session(i, TODAY - timedelta(days=i), names)
+               for i, names in enumerate([[curl], [wrist], ["squat barbell", curl]]))
+    s = [a, b, c]
+    assert history.select(s, exercise="barbell bicep curl") == [b]  # what words alone get wrong
+    assert history.select(s, exercise="barbell bicep curl", lifts=[]) == []
+    assert history.select(s, lifts=[curl]) == [a, c]
+    assert history.select(s, lifts=[wrist, "squat barbell"]) == [b, c]  # either lift
+    assert history.select(s, lifts=["curl"]) == [] == history.select(s, lifts=["Preacher Curl"])
+    assert history.select(s, until=(TODAY - timedelta(days=1)).isoformat(), lifts=[curl]) == [c]
+    assert history.lift_names(s) == [wrist, curl, "squat barbell"]
 
 
 def test_load_sessions_reads_the_jsonl_once_per_etag():

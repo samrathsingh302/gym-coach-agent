@@ -1,8 +1,9 @@
 """The step-2 smoke: ask every question of a set through the endpoint and judge it (plan ticket 6
 clause (d), built offline by ticket 6a).
 
-    uv run python scripts/smoke.py --questions eval/questions-20.jsonl --out eval/smoke-20.md
-        --require-pass 20 [--baseline eval/baseline.json] [--local] [--url URL]
+    uv run python scripts/smoke.py --questions eval/questions-20.jsonl --out /private/smoke-20.md
+        --require-pass 20 [--workers 4] [--summary eval/summary.md] [--baseline eval/baseline.json]
+        [--local] [--url URL]
 
 Each question goes through ``ask.py``'s ``ask()`` (a SigV4-signed request to the function URL). The
 PASS rule, exactly as the plan writes it:
@@ -22,9 +23,10 @@ FAIL row with its error; the report renders any JSON value (a malformed answer a
 
 The report (``--out``, overwritten) is one markdown table: question, kind, expect, the answer with
 its citations inline, the citation labels, refused?, tokens (answer in + out, query plan, embed),
-latency, PASS/FAIL and why. ``--require-pass`` is 1 to the set size (default: all of them); question
-ids are unique. The exit code is 0 only when at least ``--require-pass`` questions pass AND the
-baseline is written; 1 otherwise; 3 on an empty set.
+latency, PASS/FAIL and why. Keep this file private. ``--summary`` writes a second table with only
+question metadata, metrics, verdicts and fixed reasons. ``--require-pass`` is 1 to the set size
+(default: all of them). Question ids are unique. The exit code is 0 only when at least
+``--require-pass`` questions pass AND the baseline is written, 1 otherwise, 3 on an empty set.
 
 Only a run that reaches ``--require-pass`` writes ``--baseline`` (default ``eval/baseline.json``;
 below the bar the file is left as it was):
@@ -42,6 +44,7 @@ import re
 import shlex
 import sys
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -152,23 +155,25 @@ def tokens(result: Any) -> int | None:
     return sum(counts) if all(type(c) is int for c in counts) else None
 
 
-def run(questions: Sequence[dict[str, Any]], asker: Asker) -> list[dict[str, Any]]:
+def run(questions: Sequence[dict[str, Any]], asker: Asker, workers: int = 1) -> list[dict[str, Any]]:
     """One row per question. A failed request, and a judge that raises, are each one FAIL row."""
-    rows: list[dict[str, Any]] = []
-    for q in questions:
+    def ask_one(q: dict[str, Any]) -> dict[str, Any]:
         try:
             result, latency_ms = asker(q["question"])
         except Exception as exc:  # noqa: BLE001 — one failed request is one FAIL, not the end
-            rows.append({"q": q, "result": None, "latency_ms": None, "passed": False,
-                         "why": f"request failed: {exc}"})
-            continue
+            return {"q": q, "result": None, "latency_ms": None, "passed": False,
+                    "why": f"request failed: {exc}"}
         try:
             passed, why = judge(q, result)
         except Exception as exc:  # noqa: BLE001 — likewise one FAIL row
             passed, why = False, f"judge failed: {ask_mod.cut(repr(exc))}"
-        rows.append({"q": q, "result": result, "latency_ms": latency_ms, "passed": passed,
-                     "why": why})
-    return rows
+        return {"q": q, "result": result, "latency_ms": latency_ms, "passed": passed,
+                "why": why}
+
+    if workers == 1:
+        return [ask_one(q) for q in questions]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(ask_one, questions))
 
 
 def _cell(value: Any) -> str:
@@ -185,9 +190,38 @@ COLUMNS = ("id","question", "kind", "expect", "answer (citations inline)", "cita
            "refused", "tokens", "latency ms", "result", "why")
 
 
-def report(name: str, rows: Sequence[dict[str, Any]], require: int, cmd: str, day: str) -> list[str]:
+SUMMARY_COLUMNS = ("id", "kind", "expect", "refused", "tokens", "latency ms", "result", "reason")
+
+# Only these literals may reach the public reason column. Diagnostics can quote arbitrary text.
+SUMMARY_REASONS = (
+    "cited, gold id cited", "refused with the exact sentence and nearest",
+    "request failed", "judge failed", "malformed field", "malformed answer JSON",
+    "refused where an answer was expected", "a sentence with no text", "uncited sentence",
+    "no gold id among the citations", "answered where a refusal was expected",
+    "refused without the exact sentence", "a refusal carrying a cited sentence",
+    "a refusal carrying citations", "a refusal with a sentence beyond the fixed ones",
+    "a refusal with more than one reason sentence", "refused with no nearest passage",
+)
+
+
+def _summary_cells(row: dict[str, Any]) -> list[Any]:
+    q, res = row["q"], row["result"]
+    refused = res.get("refused") if isinstance(res, dict) else None
+    reason = next((s for s in SUMMARY_REASONS if row["why"].startswith(s)), "unclassified")
+    count, latency = tokens(res), row["latency_ms"]
+    return [
+        q["id"], q["kind"], q["expect"],
+        _refused_cell(refused) if type(refused) is bool else "—",
+        count if count is not None else "—", latency if type(latency) is int else "—",
+        "PASS" if row["passed"] else "FAIL", reason,
+    ]
+
+
+def report(name: str, rows: Sequence[dict[str, Any]], require: int, cmd: str, day: str,
+           *, summary: bool = False) -> list[str]:
     passed = sum(r["passed"] for r in rows)
     verdict = "PASS" if passed >= require else "FAIL"
+    columns = SUMMARY_COLUMNS if summary else COLUMNS
     lines = [
         f"# smoke — set {name} — {day}",
         "",
@@ -196,10 +230,13 @@ def report(name: str, rows: Sequence[dict[str, Any]], require: int, cmd: str, da
         "",
         f"passed {passed} of {len(rows)} (required {require}): {verdict}",
         "",
-        "| " + " | ".join(COLUMNS) + " |",
-        "|" + "---|" * len(COLUMNS),
+        "| " + " | ".join(columns) + " |",
+        "|" + "---|" * len(columns),
     ]
     for r in rows:
+        if summary:
+            lines.append("| " + " | ".join(_cell(c) for c in _summary_cells(r)) + " |")
+            continue
         # Any JSON value renders: a malformed answer shows its repr (cut) and "—" where a
         # well-formed one has labels; a failed request (result None) shows "—".
         q, res = r["q"], r["result"]
@@ -266,6 +303,9 @@ def main(
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--questions", type=Path, required=True, help="a questions jsonl")
     p.add_argument("--out", type=Path, required=True, help="the markdown report (overwritten)")
+    p.add_argument("--summary", type=Path, help="also write a shareable markdown summary")
+    p.add_argument("--workers", type=int, default=1, choices=range(1, 5),
+                   help="concurrent questions, each using two Lambda slots (default 1)")
     p.add_argument("--require-pass", type=int, help="exit 0 only when at least N pass (default all)")
     p.add_argument("--baseline", type=Path, default=Path("eval/baseline.json"))
     p.add_argument("--local", action="store_true",
@@ -273,9 +313,9 @@ def main(
     p.add_argument("--retrieve-fn", default=os.environ.get("GC_RETRIEVE_FN", recall.DEFAULT_RETRIEVE_FN))
     ask_mod.add_endpoint_args(p, aws=False)
     recall.add_aws_args(p)  # --profile, --region and the local path's model ids
-    # The endpoint's region (re-plan 26/11/2026: eu-north-1) is the client's, not recall.py's.
-    p.set_defaults(region=os.environ.get("AWS_REGION", ask_mod.DEFAULT_REGION))
     args = p.parse_args(argv)
+    if args.summary and args.summary.resolve() in (args.out.resolve(), args.baseline.resolve()):
+        p.error("--summary must differ from --out and --baseline")
     try:
         questions = recall.load_jsonl(args.questions, QUESTION_KEYS)
     except recall.EmptySet as exc:
@@ -300,11 +340,20 @@ def main(
     except ask_mod.AskError as exc:
         print(f"smoke: {exc}", file=sys.stderr)
         return EXIT_BELOW
-    rows = run(questions, asker)
+    rows = run(questions, asker, args.workers)
     cmd = shlex.join(["uv", "run", "python", "scripts/smoke.py", *argv])
     lines = report(name, rows, require, cmd, day)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if args.summary:
+        # Rebuild from public inputs only, including when the caller used --out=PATH.
+        public_cmd = (f"uv run python scripts/smoke.py --questions {shlex.quote(args.questions.name)} "
+                      f"--out <private> --workers {args.workers} --require-pass {require}")
+        if args.local:
+            public_cmd += " --local"
+        summary = report(name, rows, require, public_cmd, day, summary=True)
+        args.summary.parent.mkdir(parents=True, exist_ok=True)
+        args.summary.write_text("\n".join(summary) + "\n", encoding="utf-8")
     print("\n".join(lines[:6]))
 
     passed = sum(r["passed"] for r in rows)

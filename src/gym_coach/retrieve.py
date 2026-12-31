@@ -6,6 +6,11 @@ tool schema, no ``toolChoice`` forcing) returns the plan; explicit ``since``/``u
 in the event override the plan's. A relative window ("last 12 weeks") comes back as
 ``last_n``/``last_unit`` and is resolved here against today in Europe/London.
 
+A planned lift is CHOSEN, not matched: the planner sees every logged lift name and returns the ones
+asked about, and the plan's ``lifts`` keeps those that are exactly logged names. ``[]`` (a lift was
+named, none of the log's is it) selects no session; ``None`` (no lift named, or no planner) leaves
+the selection to ``exercise``, the event's own field, matched on words by ``history.select``.
+
 - ``history``: ``history.select`` over ``chunks/hevy.jsonl`` (no embedding); with neither dates nor
   an exercise, dense over ``source = hevy`` with ``date_epoch_days`` >= today - 365.
 - ``evidence``: dense over ``source = paper``; passages scoring under ``GC_MIN_SIMILARITY`` dropped.
@@ -49,7 +54,7 @@ from typing import Any
 from gym_coach import history, rerank
 from gym_coach.embed import embed_query
 from gym_coach.models import Chunk, epoch_days
-from gym_coach.prompts import PLAN_TOOL, PLAN_TOOL_NAME, plan_system
+from gym_coach.prompts import PLAN_TOOL, PLAN_TOOL_NAME, plan_message, plan_system
 from gym_coach.vectors import VectorIndex
 
 KINDS = ("history", "evidence", "coaching")
@@ -133,17 +138,19 @@ def _use_model(usage: dict[str, Any], model_id: str) -> None:
 
 
 def plan_query(question: str, deps: Deps, usage: dict[str, Any]) -> dict[str, Any]:
-    """ONE Converse call with the plan tool; ``{kind, since, until, exercise, query}``.
+    """ONE Converse call with the plan tool; ``{kind, since, until, exercise, lifts, query}``.
 
     A reply with no tool call, or an unknown kind, falls back to ``coaching`` over the question
     as written (both sources, so nothing is excluded by a planner miss)."""
     today = deps.today()
+    logged = history.lift_names(history.load_sessions(deps.bucket, deps.s3))
     resp = deps.bedrock.converse(
         modelId=deps.plan_model,
         system=[{"text": plan_system(today.isoformat())}],
-        messages=[{"role": "user", "content": [{"text": question}]}],
+        messages=[{"role": "user", "content": [{"text": plan_message(question, logged)}]}],
         toolConfig={"tools": [PLAN_TOOL]},
-        inferenceConfig={"maxTokens": PLAN_MAX_TOKENS},
+        # The same question should plan the same way twice: the CI gate is red on any recall drop.
+        inferenceConfig={"maxTokens": PLAN_MAX_TOKENS, "temperature": 0},
     )
     _use_model(usage, deps.plan_model)
     usage["plan_input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))
@@ -160,12 +167,19 @@ def plan_query(question: str, deps: Deps, usage: dict[str, Any]) -> dict[str, An
     if isinstance(last_n, int) and last_n > 0 and unit in ("days", "weeks", "months", "years"):
         since, until = resolve_window(last_n, unit, today)
     exercise = raw.get("exercise") if isinstance(raw.get("exercise"), str) else None
+    chosen = raw.get("logged_lifts")
+    lifts = None
+    # The planner sends the list, even an empty one, only when a lift was named. From then on only
+    # exact logged names count, never the lift's words.
+    if exercise or chosen is not None:
+        lifts = [name for name in logged if isinstance(chosen, list) and name in chosen]
     query = raw.get("query") if isinstance(raw.get("query"), str) and raw["query"].strip() else None
     return {
         "kind": kind,
         "since": since,
         "until": until,
         "exercise": exercise or None,
+        "lifts": lifts,
         "query": query or question,
     }
 
@@ -208,7 +222,8 @@ def _papers(
 
 def _sessions(plan: dict[str, Any], deps: Deps) -> list[dict[str, Any]]:
     chosen = history.select(
-        history.load_sessions(deps.bucket, deps.s3), plan["since"], plan["until"], plan["exercise"]
+        history.load_sessions(deps.bucket, deps.s3), plan["since"], plan["until"], plan["exercise"],
+        lifts=plan["lifts"],
     )
     return [_passage(c, None) for c in chosen]
 
@@ -268,7 +283,8 @@ def retrieve(event: dict[str, Any], deps: Deps) -> dict[str, Any]:
     if kind is None:
         plan = plan_query(question, deps, usage)
     elif kind in KINDS:
-        plan = {"kind": kind, "since": None, "until": None, "exercise": None, "query": question}
+        plan = {"kind": kind, "since": None, "until": None, "exercise": None, "lifts": None,
+                "query": question}
     else:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}; got {kind!r}")
     for k in ("since", "until"):
@@ -277,14 +293,14 @@ def retrieve(event: dict[str, Any], deps: Deps) -> dict[str, Any]:
                 raise ValueError(f"{k} must be YYYY-MM-DD; got {event[k]!r}")
             plan[k] = _iso(event[k])
     if event.get("exercise"):
-        plan["exercise"] = str(event["exercise"])
+        plan["exercise"], plan["lifts"] = str(event["exercise"]), None
     if plan["since"] and not plan["until"]:
         plan["until"] = deps.today().isoformat()
 
     nearest: list[dict[str, Any]] = []
     record = _new_rerank(bool(event.get("rerank", False)))
     if plan["kind"] == "history":
-        if plan["since"] or plan["until"] or plan["exercise"]:
+        if plan["since"] or plan["until"] or plan["exercise"] or plan["lifts"] is not None:
             passages = _sessions(plan, deps)
             if not passages:
                 # The filter selected nothing (e.g. a lift never logged): the nearest sessions by

@@ -127,7 +127,7 @@ def emit(lines: list[str], out: Path | None) -> None:
 def add_aws_args(p: argparse.ArgumentParser) -> None:
     env = os.environ.get
     p.add_argument("--profile", default=env("AWS_PROFILE", "gym-coach"))
-    p.add_argument("--region", default=env("AWS_REGION", "eu-west-2"))
+    p.add_argument("--region", default=env("AWS_REGION", "eu-north-1"))
     p.add_argument("--answer-model", default=env("GC_ANSWER_MODEL"),
                    help="the answer (and query-plan) model id; else GC_ANSWER_MODEL")
     p.add_argument("--embed-model", default=env("GC_EMBED_MODEL"),
@@ -154,9 +154,16 @@ def require_models(args: argparse.Namespace, *names: str) -> None:
 
 
 def boto_session(args: argparse.Namespace) -> Any:
+    """A named profile, or the environment's credentials for ``--profile ""`` (CI OIDC). Its clients
+    slow down and retry when Bedrock throttles: a refused call is no evidence about the answer."""
     import boto3
+    import botocore.session
+    from botocore.config import Config
 
-    return boto3.Session(profile_name=args.profile, region_name=args.region)
+    core = botocore.session.get_session()
+    core.set_default_client_config(Config(retries={"mode": "adaptive", "total_max_attempts": 10}))
+    return boto3.Session(botocore_session=core, profile_name=args.profile or None,
+                         region_name=args.region)
 
 
 def local_deps(args: argparse.Namespace, session: Any) -> Any:

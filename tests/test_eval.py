@@ -5,10 +5,14 @@ No network and no AWS client: every script's backend is injected. Model ids are 
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
+import re
 import sys
+from collections import Counter
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -17,6 +21,7 @@ sys.path.insert(0, str(EVAL))
 
 import cost
 import faithfulness
+import gate
 import recall
 
 DAY = "2026-11-24"
@@ -55,6 +60,47 @@ IDS = [f"doi:10.1000/t#{n}" for n in range(1, 11)]  # ranks 1..10
 
 
 # --- recall -------------------------------------------------------------------------------------
+
+
+def test_recall_region_defaults_to_stockholm_and_can_be_overridden(monkeypatch):
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    parser = recall.argparse.ArgumentParser()
+    recall.add_aws_args(parser)
+    assert parser.parse_args([]).region == "eu-north-1"
+    assert parser.parse_args(["--region", "eu-west-2"]).region == "eu-west-2"
+
+
+def test_questions_20_contract():
+    fields = ("id", "kind", "question", "expect", "gold", "note")
+    rows = recall.load_jsonl(EVAL / "questions-20.jsonl", fields, recall.gold_fault)
+    assert [r["id"] for r in rows] == [f"q{i:02d}" for i in range(1, 21)]
+    assert Counter(r["kind"] for r in rows) == {"history": 8, "evidence": 6, "coaching": 6}
+    assert [(r["id"], r["kind"]) for r in rows if r["expect"] == "refuse"] == [
+        ("q08", "history"), ("q20", "coaching")]
+    assert "snatch" in rows[7]["question"].lower()
+    assert "prescription" in rows[19]["question"].lower()
+    assert not re.search(r"\b(i|me|my|mine)\b", rows[19]["question"], re.I)
+    relative = re.compile(
+        r"\b(last|latest|recent(?:ly)?|lately|past|previous|next|ago|today|yesterday|tomorrow|"
+        r"currently|now|this (?:week|month|year|quarter)|so far|to date)\b", re.I)
+    session = re.compile(r"hevy:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+    paper = re.compile(r"doi:10\.\d{4,9}/[^\s#]+#[1-9]\d*")
+    for row in rows:
+        assert set(row) == set(fields)
+        assert row["question"].strip() and row["note"].strip()
+        assert not relative.search(row["question"] + " " + row["note"]), row["id"]
+        gold = row["gold"]
+        if row["expect"] == "refuse":
+            assert gold == []
+            continue
+        assert row["expect"] == "answer" and 1 <= len(gold) <= 5
+        assert len(set(gold)) == len(gold)
+        assert all(session.fullmatch(g) or paper.fullmatch(g) for g in gold)
+        if row["kind"] != "evidence":
+            assert any(session.fullmatch(g) for g in gold)
+            assert re.search(r"\b20\d{2}\b", row["question"])
+        if row["kind"] != "history":
+            assert any(paper.fullmatch(g) for g in gold)
 
 
 def test_recall_one_gold_id_counts_only_the_top_five():
@@ -396,6 +442,81 @@ def test_the_shipped_prices_file_matches_the_schema():
     assert shipped["embed"]["per_1k_tokens"] > 0 and shipped["usd_to_gbp"] > 0
 
 
+def test_the_shipped_prices_cost_the_deployed_listwise_rerank_at_the_answer_models_rates():
+    shipped = cost.load_prices(EVAL / "prices.json")
+    model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+    usage = {"plan_input_tokens": 1000, "plan_output_tokens": 100, "embed_tokens": 10,
+             "rerank_calls": 1, "model_ids": [shipped["embed"]["model_id"], model]}
+    r = cost.price(cost.tally([usage]), shipped, 1)
+    assert r["usd"] == pytest.approx(0.00110 + 0.00055 + 0.00000021)  # nothing per rerank call
+
+
+def test_stockholm_regional_prices():
+    shipped = cost.load_prices(EVAL / "prices.json")
+    model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+    assert "eu.anthropic.claude-haiku-5-5" not in shipped
+    assert shipped[model]["region"] == shipped["embed"]["region"] == "eu-north-1"
+    assert shipped[model]["input_per_1k"] == pytest.approx(1.10 / 1000)
+    assert shipped[model]["output_per_1k"] == pytest.approx(5.50 / 1000)
+    assert shipped["embed"]["per_1k_tokens"] == 0.000021
+    assert shipped["read_on"] == "2026-12-31"
+    assert shipped["usd_to_gbp"] == round(0.83300 / 1.0585, 5)
+
+
+def test_cost_parallel_usage_keeps_cycled_question_order():
+    questions = [q(str(i), [], str(i)) for i in range(4)]
+    barrier = Barrier(4, timeout=5)
+
+    def ask(question, rerank):
+        assert rerank
+        return {}, {"usage": {"input_tokens": int(question)}}
+
+    def parallel(question, rerank):
+        barrier.wait()
+        return ask(question, rerank)
+
+    serial = cost.run(questions, ask, 8, True, workers=1)
+    assert serial == [{"input_tokens": i} for i in range(4)] * 2
+    assert cost.run(questions, parallel, 8, True, workers=4) == serial
+
+
+def test_cost_parallel_failure_propagates_without_a_price(tmp_path, capsys):
+    path = write_set(tmp_path, [q(str(i), []) for i in range(8)])
+    out = tmp_path / "price.md"
+    barrier = Barrier(8, timeout=5)
+
+    def ask(question, rerank):
+        barrier.wait()
+        if question == "question 3":
+            raise RuntimeError("question 3 failed")
+        return {}, {"usage": {}}
+
+    with pytest.raises(RuntimeError, match="question 3 failed"):
+        cost.main(["--set", str(path), "--n", "8", "--workers", "8", "--out", str(out)],
+                  lambda _: ask, lambda: DAY)
+    assert not out.exists() and capsys.readouterr().out == ""
+
+
+def test_cost_stops_scheduling_on_failure():
+    calls = []
+
+    def broken(question, rerank):
+        calls.append(question)
+        raise RuntimeError("service unavailable")
+
+    with pytest.raises(RuntimeError, match="service unavailable"):
+        cost.run([q("a", [])], broken, 100, False, workers=4)
+    assert 1 <= len(calls) <= 4
+
+
+@pytest.mark.parametrize("bad", ["-1", "0", "9"])
+def test_cost_rejects_invalid_workers(tmp_path, bad):
+    path = write_set(tmp_path, [q("a", [])])
+    with pytest.raises(SystemExit) as exc:
+        cost.main(["--set", str(path), "--workers", bad], _never, _never)
+    assert exc.value.code == 2
+
+
 @pytest.mark.parametrize("broken, fault", [
     ({"usd_to_gbp": 0}, "usd_to_gbp"),
     ({"read_on": "24/11/2026"}, "read_on"),
@@ -531,3 +652,14 @@ def test_cost_listwise_rerank_prices_its_calls_at_zero_with_a_note(tmp_path, cap
 def test_a_malformed_rerank_price_entry_is_refused_naming_the_fault(rerank, fault):
     with pytest.raises(cost.PriceError, match=fault):
         cost.validate_prices(prices(rerank=rerank))
+
+
+@pytest.mark.parametrize("make", [recall.boto_session, gate.gate_session])
+def test_the_eval_clients_wait_out_throttling(make, monkeypatch):
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    client = make(argparse.Namespace(profile="", region="eu-north-1")).client("bedrock-runtime")
+    assert client.meta.config.retries["mode"] == "adaptive"
+    assert client.meta.config.retries["total_max_attempts"] == 10
+    assert client.meta.region_name == "eu-north-1"

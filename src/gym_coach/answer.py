@@ -5,6 +5,10 @@ are dropped. A sentence left with no citation, or with no text once its citation
 reply of only ``[id]``), triggers ONE regeneration that names the offending sentences; if the
 second answer still has one, the answer flips to a refusal carrying the nearest passages.
 
+A ``coaching`` question whose passages hold a session AND a paper gets that second call for a first
+reply that refused as ``unsupported`` instead: the model is told what is there and asked to look
+again, under the same rules and the same check. Two model calls per answer at most, either way.
+
 The sentence unit: a line splits at ``;``, at `` — `` / `` – `` / `` - `` between clauses, and after
 ``. ! ?`` (with any closing quote, bracket or ``*`` and any trailing ``[id]`` groups) followed by
 whitespace, whatever the next character's case or script — except after the abbreviations
@@ -35,6 +39,7 @@ from gym_coach.prompts import (
     SYSTEM_PROMPT,
     regenerate_message,
     render_passages,
+    second_look_message,
 )
 
 MAX_TOKENS = 1500
@@ -66,12 +71,18 @@ _REASON_RE = re.compile(r"\[\s*reason\s*:\s*([A-Za-z_-]+)\s*\]", re.IGNORECASE)
 
 
 def _ids_in(content: str, known: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Known and unknown ids inside one ``[...]`` group (whole content first, then split)."""
-    content = content.strip()
-    if content in known:
-        return [content], []
-    tokens = [t for t in _TOKEN_SPLIT_RE.split(content) if t]
-    return [t for t in tokens if t in known], [t for t in tokens if t not in known]
+    """Known and unknown ids inside one ``[...]`` group (whole content first, then split). An id
+    written without its ``hevy:`` or ``doi:`` label is known when the labelled id is: the rest of
+    it is exact, so it names that one passage."""
+
+    def full(token: str) -> str | None:
+        return next((i for i in (token, f"hevy:{token}", f"doi:{token}") if i in known), None)
+
+    whole = full(content.strip())
+    if whole:
+        return [whole], []
+    tokens = [t for t in _TOKEN_SPLIT_RE.split(content.strip()) if t]
+    return [i for t in tokens if (i := full(t))], [t for t in tokens if not full(t)]
 
 
 def _split_line(line: str) -> list[str]:
@@ -149,6 +160,13 @@ def refusal_reason(text: str) -> str:
     return tag if tag in REASON_TAGS else "unsupported"
 
 
+def _worth_a_second_look(text: str, kind: str | None, passages: list[dict[str, Any]]) -> bool:
+    """A coaching refusal whose every reason tag is ``unsupported``, over a session and a paper."""
+    tags = {t.lower() for t in _REASON_RE.findall(text)}
+    return (kind == "coaching" and tags == {"unsupported"}
+            and {"hevy", "paper"} <= {p["source"] for p in passages})
+
+
 def _brief(p: dict[str, Any]) -> dict[str, Any]:
     return {"id": p["id"], "label": p["label"], "snippet": p["snippet"][:SNIPPET_CHARS]}
 
@@ -177,7 +195,8 @@ def _converse(client: Any, model_id: str, messages: list[dict], usage: dict[str,
         modelId=model_id,
         system=[{"text": SYSTEM_PROMPT}],
         messages=messages,
-        inferenceConfig={"maxTokens": MAX_TOKENS},
+        # The same question should get the same answer twice.
+        inferenceConfig={"maxTokens": MAX_TOKENS, "temperature": 0},
     )
     usage["input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))
     usage["output_tokens"] += int(resp.get("usage", {}).get("outputTokens", 0))
@@ -229,6 +248,12 @@ def answer(
         text = _converse(client, model_id, messages, usage)
         sentences, uncited = parse_answer(text, by_id)
         if is_refusal(text):
+            if attempt == 1 and _worth_a_second_look(text, kind, passages):
+                messages += [
+                    {"role": "assistant", "content": [{"text": text}]},
+                    {"role": "user", "content": [{"text": second_look_message(passages)}]},
+                ]
+                continue
             # Signalled, never narrated: only the refusal and the tag's fixed sentence are kept.
             named = [by_id[i] for s in sentences for i in s["citations"]]
             nearest = list({p["id"]: p for p in named}.values()) or passages[:NEAREST]
