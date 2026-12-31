@@ -1,6 +1,7 @@
 """Cost per 1,000 answers from a real run (plan ticket 7).
 
-    uv run python eval/cost.py --n 100 --set eval/questions.jsonl [--rerank] [--out eval/results/cost.md]
+    uv run python eval/cost.py --n 100 --set eval/questions.jsonl [--workers 4] [--rerank]
+        [--out eval/results/cost.md]
 
 Asks ``--n`` questions (cycling the set) through the local retrieve + answer code of this checkout,
 sums each answer's ``usage`` — the answer call(s), the query planner, the embedding and the rerank
@@ -24,7 +25,9 @@ import argparse
 import itertools
 import json
 import sys
+import threading
 from collections.abc import Callable, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -183,10 +186,28 @@ def price(totals: dict[str, Any], prices: dict[str, Any], n: int) -> dict[str, A
     }
 
 
-def run(questions: Sequence[dict[str, Any]], ask: Ask, n: int, rerank: bool) -> list[dict]:
-    """The ``usage`` of ``n`` answers, cycling the set."""
-    return [ask(q["question"], rerank)[1]["usage"]
-            for q in itertools.islice(itertools.cycle(questions), n)]
+def run(questions: Sequence[dict[str, Any]], ask: Ask, n: int, rerank: bool,
+        workers: int = 1) -> list[dict]:
+    """The usage of n answers in question order. Never price a partial run."""
+    def usage(q: dict[str, Any]) -> dict:
+        return ask(q["question"], rerank)[1]["usage"]
+
+    batch = itertools.islice(itertools.cycle(questions), n)
+    if workers == 1:
+        return [usage(q) for q in batch]
+    # Keep at most one request per worker in flight so an error stops further paid calls.
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(usage, q) for q in itertools.islice(batch, workers)]
+        pending = set(futures)
+        while pending:
+            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                future.result()  # propagate any error before submitting more work
+            for q in itertools.islice(batch, len(done)):
+                future = pool.submit(usage, q)
+                futures.append(future)
+                pending.add(future)
+        return [future.result() for future in futures]
 
 
 def report(name: str, n: int, r: dict[str, Any], prices: dict[str, Any], cmd: str,
@@ -213,7 +234,20 @@ def report(name: str, n: int, r: dict[str, Any], prices: dict[str, Any], cmd: st
 
 
 def make_ask(args: argparse.Namespace) -> Ask:
-    return local_ask(local_deps(args, boto_session(args)), args.answer_model)
+    def build() -> Ask:
+        return local_ask(local_deps(args, boto_session(args)), args.answer_model)
+
+    if args.workers == 1:
+        return build()
+    # local_deps retains the session to create regional rerank clients. Keep it thread-local.
+    worker = threading.local()
+
+    def ask(question: str, rerank: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not hasattr(worker, "ask"):
+            worker.ask = build()
+        return worker.ask(question, rerank)
+
+    return ask
 
 
 def main(
@@ -224,6 +258,8 @@ def main(
     argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--n", type=int, default=100, help="answers to ask (the set is cycled)")
+    p.add_argument("--workers", type=int, default=1, choices=range(1, 9),
+                   help="concurrent questions sent directly to Bedrock (default 1)")
     p.add_argument("--set", type=Path, required=True, help="a questions jsonl (eval/README.md)")
     p.add_argument("--rerank", action="store_true", help="ask with rerank on")
     p.add_argument("--prices", type=Path, default=DEFAULT_PRICES)
@@ -238,7 +274,7 @@ def main(
         print(f"cost: {exc}", file=sys.stderr)
         return EXIT_EMPTY
     prices = load_prices(args.prices)  # before any question is asked
-    usages = run(questions, ask_factory(args), args.n, args.rerank)
+    usages = run(questions, ask_factory(args), args.n, args.rerank, args.workers)
     result = price(tally(usages), prices, args.n)
     emit(report(set_name(args.set), args.n, result, prices, command("cost.py", argv), today()),
          args.out)
