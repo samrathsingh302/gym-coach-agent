@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import json
 import logging
 import re
@@ -16,7 +17,7 @@ import pytest
 from botocore.exceptions import ClientError, ReadTimeoutError
 from botocore.validate import validate_parameters
 
-from gym_coach import history, public, retrieve
+from gym_coach import history, logfacts, public, retrieve
 from gym_coach.chunk import MAX_CHARS, sessions
 from gym_coach.models import Chunk
 from gym_coach.page import CLOSED_PAGE, CSP, EXAMPLES, PAGE
@@ -503,7 +504,16 @@ def test_the_reservation_covers_the_dearest_answer_there_can_be():
         asked.clear(), worst.clear()
 
 
-def test_the_reservation_is_the_sum_it_says_and_fits_the_day_seven_times():
+def test_the_reservation_has_room_for_the_records_of_every_sample_lift():
+    newest_first = sorted(SESSIONS, key=lambda c: c.meta["date"], reverse=True)
+    facts = logfacts.build(newest_first, history.lift_names(SESSIONS), "2023-01-01", "2026-12-31")
+    facts["shown"] = len(SESSIONS)
+    text = html.escape(logfacts.as_text(facts), quote=True)
+    assert len(facts["lifts"]) == 23
+    assert 0.8 * public.FACTS < public.most_tokens(text) < public.FACTS
+
+
+def test_the_reservation_is_the_sum_it_says_and_fits_the_day_five_times():
     assert public.PASSAGES == 20 * 2000 and 2000 > MAX_CHARS / 2
     assert public.QUESTION == public.most_tokens("&#x27;" * 300)
     names = history.lift_names(SESSIONS)

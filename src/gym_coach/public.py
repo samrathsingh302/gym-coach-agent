@@ -52,8 +52,10 @@ from gym_coach.answer import MAX_TOKENS, answer
 from gym_coach.embed import MAX_RETRIES
 from gym_coach.page import CLOSED_PAGE, CSP, PAGE
 from gym_coach.prompts import (
+    LOG_FACTS_RULE,
     PLAN_TOOL,
     SYSTEM_PROMPT,
+    log_second_look_message,
     plan_message,
     plan_system,
     regenerate_message,
@@ -93,19 +95,23 @@ def most_tokens(text: str) -> int:
 #   passage is at most 2,400 characters (the chunker's limit), so 1,200 tokens of prose and about
 #   150 of id and label. A table of numbers is dearer: the dearest of the 1,058 real passages is
 #   1,938 tokens for 1,595 characters. So 2,000 each.
+# - FACTS: the records worked out from the log. A question about all 23 lifts of the ten sample
+#   sessions, the most there can be, gives 14,094.
 # - REPLY: the second call carries the first reply (1,500 tokens at most, dearer when re-counted
 #   by the rule above) and may quote it again sentence by sentence.
 CALL = 1000
 LIFTS = 1000
 QUESTION = 11 * MAX_QUESTION // 2
 PASSAGES = retrieve.DEFAULT_TOP_K * 2000
+FACTS = 15_000
 REPLY = 5 * MAX_TOKENS
 PLAN_IN = (CALL + LIFTS + QUESTION + most_tokens(plan_system("2026-12-31"))
            + most_tokens(json.dumps(PLAN_TOOL)) + most_tokens(plan_message("", [])))
-ANSWER_IN = (CALL + PASSAGES + QUESTION + most_tokens(SYSTEM_PROMPT)
-             + most_tokens(render_passages("", [])))
+ANSWER_IN = (CALL + PASSAGES + FACTS + QUESTION + most_tokens(SYSTEM_PROMPT)
+             + most_tokens(LOG_FACTS_RULE) + most_tokens(render_passages("", [])))
 SECOND_IN = CALL + ANSWER_IN + REPLY + max(most_tokens(regenerate_message([])),
-                                           most_tokens(second_look_message([])))
+                                           most_tokens(second_look_message([])),
+                                           most_tokens(log_second_look_message()))
 MODEL_OUT = retrieve.PLAN_MAX_TOKENS + 2 * MAX_TOKENS
 # One embedding, retried when throttled, each try priced at the longest text Titan accepts.
 EMBED_WORST = 8192 * EMBED_PRICE
