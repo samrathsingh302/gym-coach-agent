@@ -442,6 +442,15 @@ def test_the_shipped_prices_file_matches_the_schema():
     assert shipped["embed"]["per_1k_tokens"] > 0 and shipped["usd_to_gbp"] > 0
 
 
+def test_the_shipped_prices_cost_the_deployed_listwise_rerank_at_the_answer_models_rates():
+    shipped = cost.load_prices(EVAL / "prices.json")
+    model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+    usage = {"plan_input_tokens": 1000, "plan_output_tokens": 100, "embed_tokens": 10,
+             "rerank_calls": 1, "model_ids": [shipped["embed"]["model_id"], model]}
+    r = cost.price(cost.tally([usage]), shipped, 1)
+    assert r["usd"] == pytest.approx(0.00110 + 0.00055 + 0.00000021)  # nothing per rerank call
+
+
 def test_stockholm_regional_prices():
     shipped = cost.load_prices(EVAL / "prices.json")
     model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0"

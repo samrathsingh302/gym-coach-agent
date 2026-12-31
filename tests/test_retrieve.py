@@ -637,7 +637,8 @@ def test_listwise_rerank_bills_its_tokens_as_plan_tokens_of_the_answer_model():
     assert ids(out) == [paper(i).id for i in (2, 0, 1, 3, 4)]
     assert deps.made == []  # the answer model's own client
     (call,) = deps.bedrock.converse_calls
-    assert call["modelId"] == PLANNER and "toolChoice" not in call["toolConfig"]
+    assert call["modelId"] == PLANNER
+    assert call["toolConfig"]["toolChoice"] == {"tool": {"name": "rank_passages"}}
     assert out["rerank"] == {"requested": True, "applicable": True, "applied": True,
                              "kind": "listwise", "model": PLANNER, "error": None,
                              "input_tokens": 1500, "output_tokens": 40}
