@@ -27,9 +27,9 @@ variable "min_similarity" {
 }
 
 variable "answer_model_id" {
-  description = "Claude Haiku 5.5 (EU geo inference profile) id, read from the account by scripts/aws_check.py."
+  description = "Claude Haiku 4.5 (EU geo inference profile) id, read from the account by scripts/aws_check.py."
   type        = string
-  default     = "eu.anthropic.claude-haiku-5-5"
+  default     = "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
 }
 
 variable "embed_model_id" {
