@@ -91,4 +91,4 @@ Git contains ten sample sessions as [test fixtures](tests/fixtures/). My full lo
 - Claude Haiku 4.5 writes the answers. The check proves each sentence cites a retrieved passage. It cannot tell whether the passage supports the sentence.
 - Lift names must follow the log's word order. “incline bench press” matches “Incline Bench Press (Dumbbell)”. “incline dumbbell bench press” does not.
 - The [paper reranker](src/gym_coach/rerank.py) is in the code. The Terraform deployment leaves it disabled.
-- I wrote the test questions with AI help.
+- An AI model wrote the 20 test questions and chose their expected sources. They are not questions from real users.

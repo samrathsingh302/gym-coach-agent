@@ -6,7 +6,7 @@ Each paper citation gives the DOI followed by the passage number. The commands u
 ## Does training to failure build more muscle than stopping a few reps short?
 
 ```sh
-uv run python scripts/ask.py --question "Does training to failure build more muscle than stopping a few reps short?" --json
+uv run python scripts/ask.py --region eu-north-1 --json --question "Does training to failure build more muscle than stopping a few reps short?"
 ```
 
 > There is no clear advantage to training to failure for muscle hypertrophy when volume is controlled. `[doi:10.1186/s40798-021-00404-9#9]`
@@ -28,7 +28,7 @@ uv run python scripts/ask.py --question "Does training to failure build more mus
 ## How long should I rest between sets for muscle growth?
 
 ```sh
-uv run python scripts/ask.py --question "How long should I rest between sets for muscle growth?" --json
+uv run python scripts/ask.py --region eu-north-1 --json --question "How long should I rest between sets for muscle growth?"
 ```
 
 > Hypertrophy can be achieved across a wide spectrum of rest interval ranges. `[doi:10.3389/fspor.2024.1429789#40]`
@@ -52,7 +52,7 @@ uv run python scripts/ask.py --question "How long should I rest between sets for
 ## Do I need heavy weights to build muscle, or do light weights work too?
 
 ```sh
-uv run python scripts/ask.py --question "Do I need heavy weights to build muscle, or do light weights work too?" --json
+uv run python scripts/ask.py --region eu-north-1 --json --question "Do I need heavy weights to build muscle, or do light weights work too?"
 ```
 
 > Similar muscle growth can be achieved across a wide spectrum of loading ranges. `[doi:10.3390/sports9020032#35]`
@@ -74,10 +74,26 @@ uv run python scripts/ask.py --question "Do I need heavy weights to build muscle
 - Schoenfeld BJ (2021). *Loading Recommendations for Muscle Strength, Hypertrophy, and Local Endurance: A Re-Examination of the Repetition Continuum*. [10.3390/sports9020032](https://doi.org/10.3390/sports9020032)
 - Lacio M (2021). *Effects of Resistance Training Performed with Different Loads in Untrained and Trained Male Adult Individuals on Maximal Strength and Muscle Hypertrophy: A Systematic Review*. [10.3390/ijerph182111237](https://doi.org/10.3390/ijerph182111237)
 
+## What did I lift on the incline bench press on 1 April 2024?
+
+This session is one of the ten samples in this repository.
+
+```sh
+uv run python scripts/ask.py --region eu-north-1 --json --question "What did I lift on the incline bench press on 1 April 2024?"
+```
+
+> On 1 April 2024, you performed Incline Bench Press (Dumbbell) with four sets: 55×10@8, 55×10@9, 55×10@10, and 55×7. `[hevy:a3a720b8-4077-482b-bc2f-492d8728a687]`
+
+> Your best set was 55×10, which corresponded to an estimated one-rep max of 73.5 kg. `[hevy:a3a720b8-4077-482b-bc2f-492d8728a687]`
+
+**Cited session**
+
+- 2024-04-01, `<title hidden>`. Its sets are in [sample-sets.csv](../tests/fixtures/sample-sets.csv). The estimated one-rep max comes from [`e1rm`](../src/gym_coach/models.py), the Epley formula rounded to 0.5 kg.
+
 ## How many calories should I eat to lose fat?
 
 ```sh
-uv run python scripts/ask.py --question "How many calories should I eat to lose fat?" --json
+uv run python scripts/ask.py --region eu-north-1 --json --question "How many calories should I eat to lose fat?"
 ```
 
 > I don't have evidence for that.
