@@ -214,7 +214,6 @@ def _papers(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """``(passages, below)``: the hits at or over the threshold, and the best ``NEAREST``
     under it from the same query (the refusal's "nearest thing it has")."""
-    query = " ".join(query.split()[:2])  # DELIBERATE REGRESSION for the CI proof: reverted next
     hits = _dense(query, {"source": {"$eq": "paper"}}, top_k, deps, usage)
     passing = [_passage(c, s) for c, s in hits if s >= deps.min_similarity]
     below = [_near(c, s) for c, s in hits if s < deps.min_similarity][:NEAREST]
