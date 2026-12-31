@@ -127,7 +127,7 @@ def emit(lines: list[str], out: Path | None) -> None:
 def add_aws_args(p: argparse.ArgumentParser) -> None:
     env = os.environ.get
     p.add_argument("--profile", default=env("AWS_PROFILE", "gym-coach"))
-    p.add_argument("--region", default=env("AWS_REGION", "eu-west-2"))
+    p.add_argument("--region", default=env("AWS_REGION", "eu-north-1"))
     p.add_argument("--answer-model", default=env("GC_ANSWER_MODEL"),
                    help="the answer (and query-plan) model id; else GC_ANSWER_MODEL")
     p.add_argument("--embed-model", default=env("GC_EMBED_MODEL"),

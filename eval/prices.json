@@ -1,19 +1,18 @@
 {
-  "eu.anthropic.claude-haiku-5-5": {
-    "input_per_1k": 0.00011,
-    "output_per_1k": 0.00055,
-    "model": "Claude Haiku 5.5",
-    "region": "eu-west-2",
-    "rows": "SKU 5EZX22P73JWTT3NR 'AWS Marketplace software usage|eu-west-2|Input Tokens - Standard' USD 0.1100000000 per 1M tokens; SKU D7YFZ26R67DYN5TC '...|Output Tokens - Standard' USD 0.5500000000 per 1M tokens (the non-Global rows; the model is not offered in-region in eu-west-2, so this region bills it through a cross-region profile; the price list does not label the row EU-geo)",
-    "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261123095841/eu-west-2/index.json",
-    "id_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html"
+  "eu.anthropic.claude-haiku-4-5-20251001-v1:0": {
+    "input_per_1k": 0.00110,
+    "output_per_1k": 0.00550,
+    "model": "Claude Haiku 4.5",
+    "region": "eu-north-1",
+    "rows": "SKU FEB4ER8MGKNQNXZ5 EUN1-MP:EUN1_InputTokenCount-Units, Million Input Tokens Regional, USD 1.10 per 1M. SKU C34SNXGB77XAMPBP EUN1-MP:EUN1_OutputTokenCount-Units, Million Response Tokens Regional, USD 5.50 per 1M.",
+    "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrockFoundationModels/20261222182239/eu-north-1/index.json"
   },
   "embed": {
     "model_id": "amazon.titan-embed-text-v2:0",
-    "per_1k_tokens": 0.0001,
-    "region": "eu-west-2",
-    "rows": "SKU 7VZBQ3J9QZ9A74JN EUW2-TitanEmbeddingV2-Text-input-tokens, On-demand Inference: '$0.0001 per 1K tokens for TitanEmbeddingsV2-Text-input-tokens in Europe (London)'",
-    "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/eu-west-2/index.json",
+    "per_1k_tokens": 0.000021,
+    "region": "eu-north-1",
+    "rows": "SKU HC2YM8KHUY5YBC8H EUN1-TitanEmbeddingV2-Text-input-tokens, USD 0.000021 per 1K tokens, EU (Stockholm).",
+    "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/20261229164034/eu-north-1/index.json",
     "id_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-titan-text-embeddings-v2.html"
   },
   "rerank": {
@@ -25,8 +24,8 @@
     "id_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-cohere-rerank-3-5.html"
   },
   "source_url": "https://aws.amazon.com/bedrock/pricing/",
-  "read_on": "2026-11-24",
-  "usd_to_gbp": 0.76348,
-  "rate_source": "ECB euro foreign exchange reference rates for 2026-11-24 (USD 1.0963, GBP 0.83700 per EUR; 0.83700 / 1.0963), https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml",
-  "notes": "On-demand rows as published on 2026-11-23 (price list publicationDate) and read 2026-11-24 without an AWS account. The HTML pricing page does not render the Anthropic or Titan rows, so those come from the AWS Price List bulk JSON named in each entry's source. The model ids come from the public model cards (id_source); ticket 2 reads the ids from the account, and if they differ cost.py refuses the unpriced id instead of costing it at zero. Prompts over 100,000 tokens bill at Haiku's separate Long Context rows, which this agent never reaches. Amazon Rerank 1.0 has no published row on the day; if ticket 9 picks it, its price is typed then."
+  "read_on": "2026-12-31",
+  "usd_to_gbp": 0.78696,
+  "rate_source": "ECB euro foreign exchange reference rates for 2026-12-31 (USD 1.0585, GBP 0.83300 per EUR), https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml",
+  "notes": "Stockholm AWS Price List bulk JSON read on 2026-12-31. The EU inference profile uses Haiku 4.5 Regional rows published 2026-12-22, divided by 1,000 for per-1K rates. Titan Text Embeddings V2 is priced per 1K in the 2026-12-29 list. The Cohere rerank entry retains its earlier published price."
 }
