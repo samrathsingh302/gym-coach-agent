@@ -240,8 +240,8 @@ def _sessions(plan: dict[str, Any], deps: Deps) -> tuple[list[Chunk], dict[str, 
     )
     if not _is_filter(plan):
         return matched, None
-    names = history.matched_lifts(matched, plan["exercise"], plan["lifts"])
-    return matched, logfacts.build(matched, names)
+    names = plan["lifts"] or history.matched_lifts(matched, plan["exercise"], plan["lifts"])
+    return matched, logfacts.build(matched, names, plan["since"], plan["until"])
 
 
 def _missing(

@@ -7,7 +7,8 @@ second answer still has one, the answer flips to a refusal carrying the nearest 
 
 A ``coaching`` question whose passages hold a session AND a paper gets that second call for a first
 reply that refused as ``unsupported`` instead: the model is told what is there and asked to look
-again, under the same rules and the same check. Two model calls per answer at most, either way.
+again, under the same rules and the same check. So does a ``history`` question whose facts hold the
+lift it named. Two model calls per answer at most, any way.
 
 The sentence unit: a line splits at ``;``, at `` — `` / `` – `` / `` - `` between clauses, and after
 ``. ! ?`` (with any closing quote, bracket or ``*`` and any trailing ``[id]`` groups) followed by
@@ -27,7 +28,9 @@ plus the tag's FIXED sentence from ``prompts.REASON_SENTENCES`` and no other wor
 text. Empty passages refuse with retrieve's ``nearest`` and no model call.
 
 Retrieve's ``facts`` (records worked out in code, ``gym_coach.logfacts``) go in the user message
-with one more system rule; with none, the model sees what it saw before they existed.
+with one more system rule; with none, the model sees what it saw before they existed. An answer that
+passed and names only some of the days a heaviest weight was reached gains one cited sentence with
+the others (``logfacts.add_tied_days``).
 """
 
 from __future__ import annotations
@@ -35,12 +38,14 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from gym_coach.logfacts import add_tied_days
 from gym_coach.prompts import (
     LOG_FACTS_RULE,
     REASON_SENTENCES,
     REASON_TAGS,
     REFUSAL,
     SYSTEM_PROMPT,
+    log_second_look_message,
     regenerate_message,
     render_passages,
     second_look_message,
@@ -164,11 +169,16 @@ def refusal_reason(text: str) -> str:
     return tag if tag in REASON_TAGS else "unsupported"
 
 
-def _worth_a_second_look(text: str, kind: str | None, passages: list[dict[str, Any]]) -> bool:
-    """A coaching refusal whose every reason tag is ``unsupported``, over a session and a paper."""
-    tags = {t.lower() for t in _REASON_RE.findall(text)}
-    return (kind == "coaching" and tags == {"unsupported"}
-            and {"hevy", "paper"} <= {p["source"] for p in passages})
+def _worth_a_second_look(
+    text: str, kind: str | None, passages: list[dict[str, Any]], facts: dict[str, Any] | None
+) -> bool:
+    """A refusal whose every reason tag is ``unsupported``: a coaching one over a session and a
+    paper, or a history one over facts of the lift asked about."""
+    if {t.lower() for t in _REASON_RE.findall(text)} != {"unsupported"}:
+        return False
+    if kind == "history":
+        return bool(facts and facts["lifts"])
+    return kind == "coaching" and {"hevy", "paper"} <= {p["source"] for p in passages}
 
 
 def _brief(p: dict[str, Any]) -> dict[str, Any]:
@@ -257,10 +267,12 @@ def answer(
         text = _converse(client, model_id, messages, usage, system)
         sentences, uncited = parse_answer(text, by_id)
         if is_refusal(text):
-            if attempt == 1 and _worth_a_second_look(text, kind, passages):
+            if attempt == 1 and _worth_a_second_look(text, kind, passages, facts):
+                look = (log_second_look_message() if kind == "history"
+                        else second_look_message(passages))
                 messages += [
                     {"role": "assistant", "content": [{"text": text}]},
-                    {"role": "user", "content": [{"text": second_look_message(passages)}]},
+                    {"role": "user", "content": [{"text": look}]},
                 ]
                 continue
             # Signalled, never narrated: only the refusal and the tag's fixed sentence are kept.
@@ -270,6 +282,8 @@ def answer(
             reason = [{"sentence": fixed, "citations": []}] if fixed else []
             return _result(question, kind, True, refusal + reason, by_id, nearest[:NEAREST], usage)
         if sentences and not uncited:
+            if facts:
+                sentences = add_tied_days(facts, sentences, by_id)
             return _result(question, kind, False, sentences, by_id, [], usage)
         if attempt == 1:
             messages += [

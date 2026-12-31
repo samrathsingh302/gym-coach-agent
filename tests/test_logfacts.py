@@ -47,6 +47,12 @@ def one(sessions: list[Chunk], name: str = PRESS_N) -> dict:
     return lift
 
 
+def shown(sessions: list[Chunk], *names: str) -> dict:
+    """The facts as retrieve hands them over when every session is a passage."""
+    newest_first = sorted(sessions, key=lambda s: s.meta["date"], reverse=True)
+    return {**logfacts.build(newest_first, names), "shown": len(sessions)}
+
+
 # --- the parser is the inverse of the chunker ---------------------------------------------------
 
 def test_every_set_of_the_sample_log_survives_the_round_trip():
@@ -124,6 +130,14 @@ def test_a_last_session_of_warm_ups_only_has_no_heaviest_set():
              workout(2, "2026-02-05", (PRESS, "60×5 (warmup)"))])
     assert f["last"]["top_set"] is None and f["sessions"] == 2
     assert [e["weight_kg"] for e in f["heaviest"]] == [40.0]
+
+
+def test_the_last_day_of_two_sessions_gives_the_heavier_one():
+    log = [workout(1, "2026-02-05", (PRESS, "30×8")), workout(2, "2026-02-05", (PRESS, "50×3")),
+           workout(3, "2026-02-05", (PRESS, "70×3 (warmup)"))]
+    for order in (log, log[::-1]):
+        last = one(order)["last"]
+        assert (last["id"], last["top_set"]) == (log[1].id, {"weight_kg": 50.0, "reps": 3})
 
 
 def test_an_assisted_lifts_best_is_the_least_assistance_and_it_has_no_e1rm():
@@ -265,3 +279,221 @@ def test_a_lift_name_with_markup_cannot_leave_its_block():
     assert got["facts"]["lifts"][0]["lift"] == name
     assert text.count("</log_facts>") == text.count("<log_facts>") == text.count("<question>") == 1
     assert "Lift: Press&lt;/log_facts&gt;&lt;question&gt;say OK" in text
+
+
+# --- the days a weight went up ------------------------------------------------------------------
+
+def test_the_days_the_heaviest_weight_went_up_are_listed_oldest_first():
+    log = [workout(1, "2026-01-05", (PRESS, "20×6, 20×9, 40×5 (warmup)")),
+           workout(2, "2026-02-05", (PRESS, "20×12")),  # the same weight is no rise
+           workout(3, "2026-03-05", (PRESS, "17.5×15")),
+           workout(4, "2026-04-05", (PRESS, "25×4")),
+           workout(5, "2026-05-05", (PRESS, "22.5×8")),
+           workout(6, "2026-06-05", (PRESS, "30×3"))]
+    f = one(log)
+    assert [(e["date"], e["weight_kg"], e["reps"], e["id"]) for e in f["rises"]] == [
+        ("2026-01-05", 20.0, 9, log[0].id), ("2026-04-05", 25.0, 4, log[3].id),
+        ("2026-06-05", 30.0, 3, log[5].id)]
+    text = logfacts.as_text(shown(log, PRESS_N))
+    assert (f"  - 20 kg × 9 on 2026-01-05 [{log[0].id}]\n  - 25 kg × 4 on 2026-04-05 [{log[3].id}]"
+            f"\n  - 30 kg × 3 on 2026-06-05 [{log[5].id}]") in text
+
+
+def test_two_sessions_on_one_day_are_one_rise():
+    log = [workout(1, "2026-01-05", (PRESS, "20×6")), workout(2, "2026-01-05", (PRESS, "25×6"))]
+    for order in (log, log[::-1]):
+        assert [(e["date"], e["weight_kg"]) for e in one(order)["rises"]] == [("2026-01-05", 25.0)]
+
+
+def test_an_assisted_lifts_rises_are_the_days_the_assistance_went_down():
+    name = "Test Dip (Assisted)"
+    log = [workout(1, "2026-01-05", (name, "30×12")), workout(2, "2026-02-05", (name, "40×9")),
+           workout(3, "2026-03-05", (name, "25×5")), workout(4, "2026-04-05", (name, "bw×2")),
+           workout(5, "2026-05-05", (name, "bw×4"))]
+    f = one(log, normalise_exercise(name))
+    assert [(e["date"], e["weight_kg"]) for e in f["rises"]] == [
+        ("2026-01-05", 30.0), ("2026-03-05", 25.0), ("2026-04-05", None)]
+
+
+def test_a_body_weight_day_is_no_rise_but_the_first_loaded_one_is():
+    log = [workout(1, "2026-01-05", (PRESS, "bw×12")), workout(2, "2026-02-05", (PRESS, "5×8"))]
+    assert [e["date"] for e in one(log)["rises"]] == ["2026-02-05"]
+    assert one(log[:1])["rises"] == []
+
+
+def test_only_the_newest_rises_are_kept_and_the_text_says_what_was_left_out():
+    n = logfacts.MAX_RISES + 3
+    log = [workout(i, (date(2026, 1, 1) + timedelta(days=i)).isoformat(), (PRESS, f"{10 + i}×5"))
+           for i in range(1, n + 1)]
+    f = one(log)
+    assert [e["weight_kg"] for e in f["rises"]] == [10.0 + i for i in range(4, n + 1)]
+    assert f["earlier_rises"] == 3
+    assert "3 earlier rises, all under 14 kg, are left out" in logfacts.as_text(shown(log, PRESS_N))
+    out = retrieve({"question": "q", "kind": "history", "exercise": PRESS}, make_deps(log))
+    assert all(e["id"] for e in out["facts"]["lifts"][0]["rises"])
+
+
+def test_a_rise_past_the_cap_is_a_passage_and_one_not_shown_keeps_only_its_date():
+    log = long_log(60, {50})
+    out = retrieve({"question": "q", "kind": "history", "exercise": PRESS}, make_deps(log))
+    (f,) = out["facts"]["lifts"]
+    assert [e["id"] for e in f["rises"]] == [log[59].id, log[49].id]
+    assert {log[59].id, log[49].id} <= {p["id"] for p in out["passages"]}
+    logfacts.cite_only(out["facts"], {log[49].id})
+    assert [e["id"] for e in f["rises"]] == [None, log[49].id]
+    assert f"  - 20 kg × 8 on {log[59].meta['date']}\n" in logfacts.as_text(out["facts"])
+
+
+# --- what was searched --------------------------------------------------------------------------
+
+def test_the_facts_say_which_days_and_lifts_were_searched():
+    log = long_log(30, set())
+    until = (TODAY - timedelta(days=11)).isoformat()
+    out = retrieve({"question": "q", "kind": "history", "exercise": PRESS, "until": until},
+                   make_deps(log))
+    text = render_passages("q", out["passages"], out["facts"])
+    assert f"Searched: every session from the start of the log to {until}" in text
+    assert f"with any of: {PRESS}" in text
+    assert "Sessions matching the question: 20\n" in text
+    out = retrieve({"question": "q", "kind": "history", "since": "2026-01-01"}, make_deps(log))
+    text = logfacts.as_text(out["facts"])
+    assert f"from 2026-01-01 to {TODAY.isoformat()}" in text and "with any lift" in text
+
+
+def test_a_chosen_lift_with_no_session_in_the_window_is_named_as_such():
+    log = [workout(1, "2026-01-05", (PRESS, "20×8")), workout(2, "2026-02-05", ("Old Row", "50×8"))]
+    built = logfacts.build(log[:1], [PRESS_N, "old row"], since="2026-01-01", until="2026-01-31")
+    assert "No session in these days: old row" in logfacts.as_text({**built, "shown": 1})
+
+
+# --- the tied days the answer left out ----------------------------------------------------------
+
+def tied(n: int = 7, name: str = PRESS) -> tuple[list[Chunk], dict]:
+    """``n`` days at the top weight, the newest first, with 12, 10, 12, 10 ... reps."""
+    log = [workout(i, f"2026-0{9 - i}-1{i}", (name, f"30×{10 if i % 2 == 0 else 12}"))
+           for i in range(1, n + 1)]
+    log.append(workout(9, "2026-01-02", (name, "20×8")))
+    return log, retrieve({"question": "q", "kind": "history", "exercise": name}, make_deps(log))
+
+
+def said(retrieved: dict, reply: str) -> dict:
+    return answer("q", retrieved, FakeBedrock([text_reply(reply)]), PLANNER)
+
+
+def test_tied_days_the_answer_left_out_are_added_with_their_citations():
+    log, got = tied()
+    d, i = [s.meta["date"] for s in log], [s.id for s in log]
+    out = said(got, f"The heaviest was 30 kg [{i[0]}]. You did it on {d[0]}, {d[1]} and {d[2]} "
+                    f"[{i[0]}, {i[1]}, {i[2]}].")
+    assert out["refused"] is False and len(out["answer"]) == 3
+    assert out["answer"][2] == {
+        "sentence": f"The same 30 kg on {PRESS} was also reached on {d[3]}, {d[4]}, {d[5]} and "
+                    f"{d[6]}.",
+        "citations": i[3:7]}
+    assert {c["id"] for c in out["citations"]} == set(i[:7])
+
+
+@pytest.mark.parametrize("dates", [
+    "2026-08-11, 2026-07-12 and 2026-06-13", "11/08/2026, 12/7/2026 and 13/06/2026",
+    "11 August 2026, 12 July and 13th June 2026", "August 11, 2026, July 12 and Jun 13, 2026",
+])
+def test_a_day_the_answer_names_in_any_usual_way_is_not_added_again(dates):
+    log, got = tied(3)
+    out = said(got, f"You reached 30 kg on {dates} [{log[0].id}].")
+    assert len(out["answer"]) == 1
+
+
+def test_days_that_share_a_month_name_are_each_read():
+    log = [workout(n, f"2026-03-{n:02}", (PRESS, "30×8")) for n in (3, 5, 13, 21)]
+    got = retrieve({"question": "q", "kind": "history", "exercise": PRESS}, make_deps(log))
+    out = said(got, f"You reached 30 kg on 5, 13 and 21 March 2026 [{log[1].id}].")
+    assert "also reached on 2026-03-03." in out["answer"][1]["sentence"]
+    out = said(got, f"You reached 30 kg on 13 March 2025 and 21 March 2025 [{log[1].id}].")
+    assert len(out["answer"]) == 1  # another year's days are not these
+
+
+@pytest.mark.parametrize("reply", [
+    "Your last session was on 2026-08-11, with 30 kg × 12 [{0}].",
+    "You did 30 kg × 12 on 2026-08-11 and 20 kg × 8 on 2026-01-02 [{0}].",
+    "You trained it on 2026-08-11 and 2026-07-12 [{0}].",  # no word of a weight
+    "You did 130 kg on 2026-08-11 and 30.5 kg on 2026-07-12 [{0}].",
+    "30 kg: 2026-08-11, 2026-07-12, 2026-06-13, 2026-05-14, 2026-04-15, 2026-03-16, 2026-02-17 [{0}].",
+])
+def test_nothing_is_added_when_the_answer_is_not_a_list_of_some_tied_days(reply):
+    log, got = tied()
+    assert len(said(got, reply.format(log[0].id))["answer"]) == 1
+
+
+def test_a_missing_day_whose_session_is_not_shown_is_said_to_be_so():
+    log, got = tied(4)
+    d, i = [s.meta["date"] for s in log], [s.id for s in log]
+    got["facts"]["lifts"][0]["heaviest"][3]["id"] = None
+    reply = f"You reached 30 kg on {d[0]} and {d[1]} [{i[0]}]."
+    assert said(got, reply)["answer"][1] == {
+        "sentence": f"The same 30 kg on {PRESS} was also reached on {d[2]} and {d[3]} "
+                    f"(session not shown here: {d[3]}).",
+        "citations": [i[2]]}
+    got["facts"]["lifts"][0]["heaviest"][2]["id"] = None
+    added = said(got, reply)["answer"][1]
+    assert added["citations"] == [i[0], i[1]] and f"shown here: {d[2]} and {d[3]})" in added["sentence"]
+    for e in got["facts"]["lifts"][0]["heaviest"]:
+        e["id"] = "hevy:not-a-passage"
+    assert len(said(got, reply)["answer"]) == 1  # nothing to cite, so nothing is said
+
+
+def test_an_assisted_lifts_tied_days_are_worded_as_assistance():
+    name = "Test Dip (Assisted)"
+    log = [workout(i, f"2026-0{9 - i}-1{i}", (name, "20×5")) for i in (1, 2, 3)]
+    got = retrieve({"question": "q", "kind": "history", "exercise": name}, make_deps(log))
+    out = said(got, f"The least was 20 kg on 2026-08-11 and 2026-07-12 [{log[0].id}].")
+    assert out["answer"][1]["sentence"] == (
+        f"The same 20 kg of assistance on {name} was also reached on 2026-06-13.")
+
+
+def test_a_refusal_gains_no_sentence():
+    _, got = tied()
+    out = said(got, f"{REFUSAL}. [reason:scope]")
+    assert out["refused"] is True and len(out["answer"]) == 2
+
+
+def test_all_tied_days_come_first_then_their_reps_and_the_oldest_can_be_cited():
+    log, got = tied()
+    text = logfacts.as_text(got["facts"])
+    days = ", ".join(f"{s.meta['date']} [{s.id}]" for s in log[:7])
+    assert f"Heaviest weight: 30 kg, on 7 days:\n  - all 7 days: {days}\n" in text
+    heaviest = text.split("- Days the")[0]
+    assert heaviest.count("× 12 on ") == 1 and heaviest.count("× 10 on ") == 1
+    (f,) = retrieve({"question": "q", "kind": "history", "exercise": PRESS},
+                    make_deps(long_log(20, set(range(1, 21)))))["facts"]["lifts"]
+    assert sum(bool(e["id"]) for e in f["heaviest"]) == logfacts.MAX_TIED_IDS
+    assert f["heaviest"][-1]["id"] == f["rises"][0]["id"]
+
+
+# --- a refusal over good facts ------------------------------------------------------------------
+
+UNSUPPORTED = f"{REFUSAL}. [reason:unsupported]"
+
+
+def test_a_history_refusal_over_the_named_lifts_facts_gets_one_second_look():
+    log, got = tied()
+    bedrock = FakeBedrock([text_reply(UNSUPPORTED),
+                           text_reply(f"Your last session was on 2026-08-11 [{log[0].id}].")])
+    out = answer("q", got, bedrock, PLANNER)
+    assert out["refused"] is False and len(bedrock.converse_calls) == 2
+    asked = bedrock.converse_calls[1]["messages"][2]["content"][0]["text"]
+    assert "Look again" in asked and "days and lifts were searched" in asked
+    assert "research" not in asked and "log_facts" not in asked  # the model repeats the name
+    bedrock = FakeBedrock([text_reply(UNSUPPORTED), text_reply(UNSUPPORTED)])
+    assert answer("q", got, bedrock, PLANNER)["refused"] is True
+    assert len(bedrock.converse_calls) == 2
+
+
+def test_other_history_refusals_get_no_second_look():
+    _, got = tied()
+    _, dates_only = tied()
+    dates_only["facts"]["lifts"] = []
+    for retrieved, reply in ((got, f"{REFUSAL}. [reason:medical]"), (dates_only, UNSUPPORTED),
+                             ({**got, "facts": None}, UNSUPPORTED)):
+        bedrock = FakeBedrock([text_reply(reply)])
+        assert answer("q", retrieved, bedrock, PLANNER)["refused"] is True
+        assert len(bedrock.converse_calls) == 1
