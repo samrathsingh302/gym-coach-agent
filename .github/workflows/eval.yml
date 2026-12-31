@@ -21,7 +21,20 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      trusted_ref: ${{ steps.branch.outputs.trusted_ref }}
     steps:
+      # GitHub expression equality ignores case. Match the two trusted refs exactly in Bash.
+      - name: Check the branch for the live gate
+        id: branch
+        shell: bash
+        run: |
+          case "$GITHUB_REF" in
+            refs/heads/main|refs/heads/ci-proof) trusted=true ;;
+            *) trusted=false ;;
+          esac
+          echo "trusted_ref=$trusted" >> "$GITHUB_OUTPUT"
+
       - name: Live gate not run (pull request)
         if: github.event_name == 'pull_request'
         run: echo "live gate did not run - a pull request runs the unit tests only; recall and injections were not checked live" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -46,6 +59,7 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       github.repository == 'samrathsingh302/gym-coach-agent' &&
+      needs.unit.outputs.trusted_ref == 'true' &&
       (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/ci-proof')
     runs-on: ubuntu-latest
     timeout-minutes: 15
