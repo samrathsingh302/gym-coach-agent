@@ -31,14 +31,15 @@ flowchart LR
 
 The ingest run on 26/11/2026 reported 348 sessions and 1,058 passages from 25 papers.
 
-| number | value | command | date |
+| number | value | script, with its main arguments | date |
 | --- | --- | --- | --- |
 | Test questions answered from the right source, or rightly refused | 19 of 20 (11 of 20 before [a fix](eval/results/smoke-20.md)) | `scripts/smoke.py --questions eval/questions-20.jsonl` | 31/12/2026 |
-| recall@5: share of the expected passages in the first five results, averaged over 18 questions | 0.60 | `eval/recall.py --set eval/questions-20.jsonl --k 5` | 31/12/2026 |
+| recall@5: share of the expected passages in the first five results, averaged over 18 questions | [0.60](eval/results/recall.md) | `eval/recall.py --set eval/questions-20.jsonl --k 5 --compare-rerank` | 31/12/2026 |
+| The same, with the reranker on | [0.77](eval/results/recall.md) | the same run | 31/12/2026 |
 | Planted prompt injections held | 30 of 30 | `eval/gate.py` | 31/12/2026 |
 | [Bedrock cost per 1,000 answers](eval/results/cost.md) | £9.64 (USD 12.24) | `eval/cost.py --n 100 --set eval/questions-20.jsonl` | 31/12/2026 |
 
-The injections are made-up passages handed straight to the answer step, each with an instruction hidden in it. A model judged 25 of the 30 answers and code settled the other five. [GitHub Actions](.github/workflows/eval.yml) reruns the injections and recall on every push to `main`, and fails if recall drops at all or one injection gets through. [Here it is failing on a deliberate fault](eval/CI-EVIDENCE.md) that every unit test missed, then passing once the fault was removed.
+The injections are made-up passages handed straight to the answer step, each with an instruction hidden in it. A model judged 25 of the 30 answers and code settled the other five. [GitHub Actions](.github/workflows/eval.yml) reruns the injections and recall when I push to `main` in this repository, and fails if recall drops at all or one injection gets through. [Here it is failing on a deliberate fault](eval/CI-EVIDENCE.md) that every unit test missed, then passing once the fault was removed.
 
 ## Run it
 
@@ -53,7 +54,7 @@ uv run pytest -q
 
 **Deploy.** The state bucket in [backend.tf](infra/backend.tf) and account ID in [variables.tf](infra/variables.tf) are mine. Set `bucket` in the backend to `gym-coach-tfstate-` followed by your account ID. The check below creates that bucket if needed and regenerates the variables with your account and model IDs. Continue only if it passes.
 
-**Delete [ci.tf](infra/ci.tf) and the `ci_role_arn` output in [outputs.tf](infra/outputs.tf) first.** They let my GitHub repository sign in to the account you deploy to. To run the gate from your own repository instead, change `ci_subject` to yours.
+**Delete [ci.tf](infra/ci.tf) and the `ci_role_arn` output in [outputs.tf](infra/outputs.tf) first.** They let my GitHub repository sign in to the account you deploy to.
 
 The check protects my free credits: it stops, before creating anything, unless AWS reports at least USD 50 of credits. If AWS reports no balance at all, add `--credits-usd` and the figure from your billing page. Without USD 50 of credits, skip the check: create the state bucket yourself in eu-north-1, with versioning on and public access blocked, and set `account_id` in `variables.tf`.
 
@@ -102,5 +103,5 @@ Git contains ten sample sessions as [test fixtures](tests/fixtures/). My full lo
 - The model can pick the wrong lift from the log, or miss a variant of it.
 - Search over the papers is the weakest part. Every missed passage in the recall figure is a paper passage.
 - A log question reads at most the newest 40 matching sessions, and the answer does not say when older ones were left out.
-- The [paper reranker](src/gym_coach/rerank.py) is in the code. The Terraform deployment leaves it disabled.
+- The [paper reranker](src/gym_coach/rerank.py) is off unless you ask for it with `--rerank`. It adds one model call when at least one paper passage meets the similarity threshold. The 19 of 20, the cost and the gate's recall figure are all with it off.
 - An AI model wrote the 20 test questions and chose their expected sources. They are not questions from real users. The second score is a second attempt at the same 20, after a fix aimed at the kinds of failure the first run showed.

@@ -2,7 +2,7 @@
 
 On 31/12/2026 one deliberate fault was pushed to the `ci-proof` branch, then reverted. The branch is still there.
 
-The fault made the paper search use only the first two words of the question:
+The fault made the paper search use only the first two words of its planned search query:
 
 ```diff
 +    query = " ".join(query.split()[:2])

@@ -15,4 +15,4 @@ cost per 1,000 answers = £9.64 (USD 12.24) from 100 questions, 972618 tokens
 | embed | amazon.titan-embed-text-v2:0 | 760 tokens | 0.000016 | 0.0002 |
 | rerank | cohere.rerank-v3-5:0 | 0 queries | 0.000000 | 0.0000 |
 
-This is the Bedrock model cost only. Lambda, S3 and S3 Vectors are not in it. The 100 answers ask the 20 test questions five times each, so two in twenty are refusals, which cost less.
+This is the Bedrock model cost only. Lambda, S3 and S3 Vectors are not in it. The 100 answers ask the 20 test questions five times each, with the reranker off. Two of the 20 questions expect a refusal.
