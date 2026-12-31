@@ -7,12 +7,14 @@ The file is read once per warm container and re-read only when its ETag changes.
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import Any
 
 from gym_coach.ingest import jsonl_key, parse_chunks_jsonl
 from gym_coach.models import Chunk, epoch_days, normalise_exercise
 
 DEFAULT_LIMIT = 40
+_ES_PLURALS = ("sses", "shes", "ches", "xes")
 
 # (bucket, key) -> (etag, chunks): one entry per warm container.
 _CACHE: dict[tuple[str, str], tuple[str, list[Chunk]]] = {}
@@ -34,6 +36,36 @@ def load_sessions(bucket: str, client: Any) -> list[Chunk]:
     return chunks
 
 
+def _singular(word: str) -> str:
+    """A simple English plural undone: ``raises`` -> ``raise``, ``presses`` -> ``press``."""
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith(_ES_PLURALS):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 2:
+        return word[:-1]
+    return word
+
+
+def _words(name: str) -> list[str]:
+    return [_singular(w) for w in normalise_exercise(name).split()]
+
+
+def _joined(words: list[str]) -> set[str]:
+    return {a + b for a, b in pairwise(words)}
+
+
+def _is_lift(asked: list[str], name: str) -> bool:
+    """Every asked word is in this ONE logged name, in any order; two neighbouring words on
+    either side also count as their joined form (``pull up`` = ``pullup``)."""
+    logged = _words(name)
+    known = {*logged, *_joined(logged)}
+    return all(
+        w in known or not known.isdisjoint(_joined(asked[max(i - 1, 0) : i + 2]))
+        for i, w in enumerate(asked)
+    )
+
+
 def select(
     sessions: list[Chunk],
     since: str | None = None,
@@ -42,17 +74,17 @@ def select(
     limit: int = DEFAULT_LIMIT,
 ) -> list[Chunk]:
     """Sessions in ``[since, until]`` (inclusive ``YYYY-MM-DD``, either open) that hold an
-    exercise whose normalised name contains ``exercise`` normalised; newest first, at most
+    exercise whose name holds every word of ``exercise`` (``_is_lift``); newest first, at most
     ``limit``. Ties on a date keep a stable order by chunk id."""
     lo = epoch_days(since) if since else None
     hi = epoch_days(until) if until else None
-    needle = normalise_exercise(exercise) if exercise else ""
+    asked = _words(exercise) if exercise else []
     picked = []
     for s in sessions:
         day = int(s.meta["date_epoch_days"])
         if (lo is not None and day < lo) or (hi is not None and day > hi):
             continue
-        if needle and not any(needle in name for name in s.meta.get("exercises", [])):
+        if asked and not any(_is_lift(asked, name) for name in s.meta.get("exercises", [])):
             continue
         picked.append(s)
     picked.sort(key=lambda s: s.id)

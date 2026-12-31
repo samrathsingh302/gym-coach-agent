@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 
 from gym_coach.models import Chunk, epoch_days
-from gym_coach.prompts import PLAN_TOOL_NAME
+from gym_coach.prompts import PLAN_TOOL_NAME, plan_system
 from gym_coach.retrieve import Deps, coaching_order, london_today, retrieve
 
 TODAY = date(2026, 11, 24)
@@ -186,6 +186,40 @@ def test_the_plan_resolves_last_12_weeks_and_an_exercise_against_london_today():
     assert call["toolConfig"]["tools"][0]["toolSpec"]["name"] == PLAN_TOOL_NAME
     assert "toolChoice" not in call["toolConfig"]  # no forcing (plan clause f)
     assert out["usage"]["plan_input_tokens"] == 120 and out["usage"]["plan_output_tokens"] == 30
+
+
+def test_the_planner_is_told_to_date_every_named_time_and_to_plan_advice_as_coaching():
+    rules = " ".join(plan_system("2026-11-24").split())
+    for rule in (
+        'the question names a date, a month, a year or a range, set since and until',
+        "one day: that day as both since and until",
+        'a month: its first and last day ("March 2025": 2025-03-01 and 2025-03-31)',
+        "Numeric dates are day first: 03/04/2025 is 3 April 2025",
+        "with no year is the most recent one that is not after today",
+        'set last_n and last_unit and omit since/until',
+        'is "coaching" even when it names a past session, a date or a lift',
+        "never swap an exercise for a similar one",
+    ):
+        assert rule in rules
+
+
+def test_a_named_month_selects_its_first_to_its_last_day():
+    days = [date(2025, 2, 28), date(2025, 3, 1), date(2025, 3, 31), date(2025, 4, 1)]
+    deps = make_deps([session(i, d, ["pull up"]) for i, d in enumerate(days)],
+                     replies=[tool_reply({"kind": "history", "exercise": "pull-ups", "query": "q",
+                                          "since": "2025-03-01", "until": "2025-03-31"})])
+    out = retrieve({"question": "How did my pull-ups go in March 2025?"}, deps)
+    assert [p["meta"]["date"] for p in out["passages"]] == ["2025-03-31", "2025-03-01"]
+
+
+def test_advice_on_a_named_session_gets_that_session_and_papers():
+    deps = make_deps(twelve_week_sessions(), hits=PAPER_HITS, replies=[tool_reply({
+        "kind": "coaching", "exercise": "incline press", "query": "load progression",
+        "since": "2026-11-21", "until": "2026-11-21"})])
+    out = retrieve({"question": "My incline press on 21 November stalled, what next?"}, deps)
+    assert out["plan"]["kind"] == "coaching" and out["plan"]["until"] == "2026-11-21"
+    assert [p["meta"]["date"] for p in out["passages"] if p["source"] == "hevy"] == ["2026-11-21"]
+    assert sum(p["source"] == "paper" for p in out["passages"]) == 5
 
 
 def test_a_planner_reply_without_the_tool_falls_back_to_coaching_on_the_question():
