@@ -25,6 +25,9 @@ model refusing; the refusal is SIGNALLED by a
 ``[reason:medical|scope|unsupported]`` tag, never narrated, so the result is the refusal sentence
 plus the tag's FIXED sentence from ``prompts.REASON_SENTENCES`` and no other word of the model's
 text. Empty passages refuse with retrieve's ``nearest`` and no model call.
+
+Retrieve's ``facts`` (records worked out in code, ``gym_coach.logfacts``) go in the user message
+with one more system rule; with none, the model sees what it saw before they existed.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ import re
 from typing import Any
 
 from gym_coach.prompts import (
+    LOG_FACTS_RULE,
     REASON_SENTENCES,
     REASON_TAGS,
     REFUSAL,
@@ -190,10 +194,13 @@ def _usage(retrieved: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _converse(client: Any, model_id: str, messages: list[dict], usage: dict[str, Any]) -> str:
+def _converse(
+    client: Any, model_id: str, messages: list[dict], usage: dict[str, Any],
+    system: str = SYSTEM_PROMPT,
+) -> str:
     resp = client.converse(
         modelId=model_id,
-        system=[{"text": SYSTEM_PROMPT}],
+        system=[{"text": system}],
         messages=messages,
         # The same question should get the same answer twice.
         inferenceConfig={"maxTokens": MAX_TOKENS, "temperature": 0},
@@ -241,11 +248,13 @@ def answer(
         return _result(question, kind, True, refusal, {}, nearest, usage)
 
     by_id = {p["id"]: p for p in passages}
+    facts = retrieved.get("facts")
+    system = SYSTEM_PROMPT + LOG_FACTS_RULE if facts else SYSTEM_PROMPT
     messages: list[dict[str, Any]] = [
-        {"role": "user", "content": [{"text": render_passages(question, passages)}]}
+        {"role": "user", "content": [{"text": render_passages(question, passages, facts)}]}
     ]
     for attempt in (1, 2):
-        text = _converse(client, model_id, messages, usage)
+        text = _converse(client, model_id, messages, usage, system)
         sentences, uncited = parse_answer(text, by_id)
         if is_refusal(text):
             if attempt == 1 and _worth_a_second_look(text, kind, passages):
