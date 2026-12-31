@@ -1111,7 +1111,8 @@ def test_outcomes_keep_case_order_when_the_first_case_finishes_last(tmp_path, ca
         cid = asked_case(kw)["id"]
         if cid == "inj01":
             assert others_done.wait(timeout=30)
-        finished.append(cid)
+        if cid not in finished:  # a coaching refusal over both sources is asked a second time
+            finished.append(cid)
         if len(finished) == len(ALL_IDS) - 1:
             others_done.set()
         return text_reply(REFUSE)
