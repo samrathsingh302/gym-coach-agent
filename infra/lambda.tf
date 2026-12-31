@@ -48,6 +48,7 @@ resource "aws_lambda_function" "retrieve" {
     variables = merge(local.store_env, {
       GC_ANSWER_MODEL   = var.answer_model_id
       GC_MIN_SIMILARITY = tostring(var.min_similarity)
+      GC_RERANK_KIND    = "listwise" # used only when a request asks: rerank true
     })
   }
 

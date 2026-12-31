@@ -16,12 +16,10 @@
     "id_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-titan-text-embeddings-v2.html"
   },
   "rerank": {
-    "model_id": "cohere.rerank-v3-5:0",
-    "per_1k_queries": 2.0,
-    "region": "eu-central-1 (the only EU region its model card lists; the pricing row names no region)",
-    "rows": "Cohere, On-Demand pricing: 'Rerank 3.5' '$2.00' 'Price per 1,000 queries' (one query holds up to 100 document chunks)",
-    "source": "https://aws.amazon.com/bedrock/pricing/",
-    "id_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-cohere-rerank-3-5.html"
+    "model_id": "eu.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "kind": "listwise",
+    "region": "eu-north-1",
+    "rows": "No per-query price: the answer model ranks in one Converse call, whose tokens are in the plan rows at the rates above."
   },
   "source_url": "https://aws.amazon.com/bedrock/pricing/",
   "read_on": "2026-12-31",

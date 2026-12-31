@@ -201,7 +201,10 @@ def test_listwise_drops_invented_ids_counts_duplicates_once_and_keeps_omitted_in
         "listwise", ANSWER, 1200, 30)
     (call,) = client.calls
     assert call["modelId"] == ANSWER
-    assert call["toolConfig"] == {"tools": [rr.LISTWISE_TOOL]}  # no toolChoice forcing
+    assert call["toolConfig"] == {  # the tool is required: only offered, the model may write prose
+        "tools": [rr.LISTWISE_TOOL], "toolChoice": {"tool": {"name": "rank_passages"}}}
+    assert call["inferenceConfig"]["temperature"] == 0
+    assert call["inferenceConfig"]["maxTokens"] >= 20 * 40  # twenty ids, up to 40 tokens each
     assert call["system"] == [{"text": rr.listwise_system(5)}]
 
 
@@ -210,6 +213,29 @@ def test_listwise_respects_top_n():
     client = FakeConverse(tool_reply([p["id"] for p in reversed(ps)]))
     out = rr.rerank("q", ps, 5, listwise_config(client))
     assert [p["id"] for p in out.passages] == [ps[i]["id"] for i in (7, 6, 5, 4, 3, 0, 1, 2)]
+
+
+def test_listwise_request_is_valid_for_the_installed_service_model():
+    client = boto3.client("bedrock-runtime", region_name=REGION,
+                          aws_access_key_id="testing", aws_secret_access_key="testing")
+    ps = passages(2)
+    stub = Stubber(client)
+    stub.add_response("converse", {
+        **tool_reply([ps[1]["id"]]), "stopReason": "tool_use", "metrics": {"latencyMs": 1},
+        "usage": {"inputTokens": 5, "outputTokens": 3, "totalTokens": 8}})
+    with stub:
+        out = rr.rerank("q", ps, 5, listwise_config(client))
+    assert out.applied and out.passages == [ps[1], ps[0]]
+
+
+def test_listwise_counts_an_id_without_its_label_when_the_rest_is_exact():
+    ps = [*passages(3), {"id": "hevy:abc-1", "snippet": "a session"}]
+    ranked = ["hevy:10.1000/p0#1",  # the wrong label
+              "10.1000/p0",  # not the whole id
+              "10.1000/p2#1", "doi:10.1000/p2#1", "abc-1"]
+    out = rr.rerank("q", ps, 5, listwise_config(FakeConverse(tool_reply(ranked))))
+    assert out.applied and out.error is None
+    assert [p["id"] for p in out.passages] == [ps[i]["id"] for i in (2, 3, 0, 1)]
 
 
 def test_listwise_quotes_passages_as_data_and_uses_the_configured_model():

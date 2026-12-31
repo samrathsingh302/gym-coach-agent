@@ -13,10 +13,12 @@ raises: a failure returns the dense order unchanged with ``error`` set.
   bedrockRerankingConfiguration: {numberOfResults, modelConfiguration: {modelArn}}}``; the reply's
   ``results`` = ``[{index, relevanceScore, document?}]``, ``index`` into ``sources``.
 - ``listwise``: ONE Converse call to the answer model (``GC_RERANK_MODEL`` overrides it) with a
-  tool schema returning the passage ids in preferred order; no ``toolChoice`` forcing. Ids the
-  model invents are dropped, duplicates count once, ids it omits keep their dense order after the
-  ranked ones. Passages are quoted as data (HTML-escaped), never instructions. The call's tokens
-  are reported so retrieve can bill them at the answer model's rates.
+  tool schema returning the passage ids in preferred order, at temperature 0. The tool is REQUIRED
+  (``toolChoice``): only offered it, Claude Haiku 4.5 may write prose instead. An id written
+  without its ``hevy:`` or ``doi:`` label counts when the rest is exact. Ids the model invents are
+  dropped, duplicates count once, ids it omits keep their dense order after the ranked ones.
+  Passages are quoted as data (HTML-escaped), never instructions. The call's tokens are reported
+  so retrieve can bill them at the answer model's rates.
 
 Configuration (retrieve reads it from the environment, never literals): ``GC_RERANK_KIND``
 (``bedrock`` | ``listwise``; unset = no reranker, ``error: "not configured"``, no call),
@@ -37,7 +39,7 @@ NOT_CONFIGURED = "not configured"
 ERROR_MAX_CHARS = 300
 
 LISTWISE_TOOL_NAME = "rank_passages"
-LISTWISE_MAX_TOKENS = 400
+LISTWISE_MAX_TOKENS = 1000  # twenty ids with room to spare
 LISTWISE_TOOL = {
     "toolSpec": {
         "name": LISTWISE_TOOL_NAME,
@@ -113,14 +115,18 @@ def reorder(
     passages: Sequence[dict[str, Any]], ranked_ids: Sequence[str], top_n: int
 ) -> list[dict[str, Any]]:
     """The first ``top_n`` distinct known ids of ``ranked_ids`` first, then every other passage in
-    its original (dense) order. Unknown ids are dropped. Raises ``RerankError`` when no ranked id
-    is a passage id."""
+    its original (dense) order. An id without its ``hevy:`` or ``doi:`` label is known when the
+    labelled id is (as in ``answer._ids_in``); unknown ids are dropped. Raises ``RerankError`` when
+    no ranked id is a passage id."""
     by_id = {p["id"]: p for p in passages}
     head: list[str] = []
-    for pid in ranked_ids:
+    for given in ranked_ids:
         if len(head) >= top_n:
             break
-        if isinstance(pid, str) and pid in by_id and pid not in head:
+        if not isinstance(given, str):
+            continue
+        pid = next((i for i in (given, f"hevy:{given}", f"doi:{given}") if i in by_id), None)
+        if pid and pid not in head:
             head.append(pid)
     if not head:
         raise RerankError("the ranking named no known passage id")
@@ -172,8 +178,9 @@ def listwise_call(
         modelId=model,
         system=[{"text": listwise_system(top_n)}],
         messages=[{"role": "user", "content": [{"text": listwise_prompt(question, passages)}]}],
-        toolConfig={"tools": [LISTWISE_TOOL]},
-        inferenceConfig={"maxTokens": LISTWISE_MAX_TOKENS},
+        toolConfig={"tools": [LISTWISE_TOOL],
+                    "toolChoice": {"tool": {"name": LISTWISE_TOOL_NAME}}},
+        inferenceConfig={"maxTokens": LISTWISE_MAX_TOKENS, "temperature": 0},
     )
     usage = resp.get("usage") or {}
     tokens_in, tokens_out = int(usage.get("inputTokens", 0)), int(usage.get("outputTokens", 0))
