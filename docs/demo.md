@@ -1,7 +1,8 @@
 # Recorded demo
 
-Claude Haiku 4.5 answered these questions through the live endpoint on 31/12/2026.
-Each paper citation gives the DOI followed by the passage number. The commands use the [deployed service](../README.md#run-it).
+Claude Haiku 4.5 gave these answers through the live endpoint on 31/12/2026. They are copied from the recorded JSON, word for word.
+Each citation is the exact id of the passage the sentence rests on: a paper's DOI and passage number, or a session in the log.
+The commands use the [deployed service](../README.md#run-it).
 
 ## Does training to failure build more muscle than stopping a few reps short?
 
@@ -9,21 +10,20 @@ Each paper citation gives the DOI followed by the passage number. The commands u
 uv run python scripts/ask.py --region eu-north-1 --json --question "Does training to failure build more muscle than stopping a few reps short?"
 ```
 
-> There is no clear advantage to training to failure for muscle hypertrophy when volume is controlled. `[doi:10.1186/s40798-021-00404-9#9]`
+> There is no evidence to support that resistance training performed to momentary muscular failure is superior to non-failure resistance training for muscle hypertrophy. `[doi:10.1007/s40279-022-01784-y#3]`
 
-> A systematic review found no difference in muscle hypertrophy between resistance training performed to momentary muscular failure compared to non-failure, with only a trivial advantage for set failure versus non-failure overall. `[doi:10.1007/s40279-022-01784-y#2]` `[doi:10.1007/s40279-022-01784-y#27]`
+> When studies applying any definition of set failure are analyzed together, there is only a trivial advantage for training to set failure versus non-failure. `[doi:10.1007/s40279-022-01784-y#2]`
 
-> The relationship between how close you train to failure and muscle growth appears to be non-linear rather than a simple "closer is better". `[doi:10.1007/s40279-022-01784-y#43]`
+> Skeletal muscle can be effectively stimulated to hypertrophy prior to reaching momentary muscular failure during resistance training. `[doi:10.1007/s40279-022-01784-y#38]`
 
-> However, when lifting lighter loads, training closer to failure may be more important for recruiting all available muscle fibers and achieving hypertrophy. `[doi:10.3390/ijerph182111237#32]`
+> Training to failure elevates muscle damage and elongates recovery time considerably compared to not training to failure. `[doi:10.1186/s40798-021-00404-9#9]`
 
-> The key factors are achieving sufficient proximity to failure alongside adequate volume (approximately 12–20 sets per week for a muscle group) rather than necessarily reaching complete failure. `[doi:10.1007/s40279-022-01784-y#46]`
+> Two systematic reviews and meta-analyses demonstrated no difference in hypertrophy between training to failure compared to not training to failure when volume was equalized. `[doi:10.1186/s40798-021-00404-9#9]`
 
 **Cited papers**
 
-- Hickmott LM (2022). *The Effect of Load and Volume Autoregulation on Muscular Strength and Hypertrophy: A Systematic Review and Meta-Analysis*. [10.1186/s40798-021-00404-9](https://doi.org/10.1186/s40798-021-00404-9)
 - Refalo MC (2023). *Influence of Resistance Training Proximity-to-Failure on Skeletal Muscle Hypertrophy: A Systematic Review with Meta-analysis*. [10.1007/s40279-022-01784-y](https://doi.org/10.1007/s40279-022-01784-y)
-- Lacio M (2021). *Effects of Resistance Training Performed with Different Loads in Untrained and Trained Male Adult Individuals on Maximal Strength and Muscle Hypertrophy: A Systematic Review*. [10.3390/ijerph182111237](https://doi.org/10.3390/ijerph182111237)
+- Hickmott LM (2022). *The Effect of Load and Volume Autoregulation on Muscular Strength and Hypertrophy: A Systematic Review and Meta-Analysis*. [10.1186/s40798-021-00404-9](https://doi.org/10.1186/s40798-021-00404-9)
 
 ## How long should I rest between sets for muscle growth?
 
@@ -31,19 +31,13 @@ uv run python scripts/ask.py --region eu-north-1 --json --question "Does trainin
 uv run python scripts/ask.py --region eu-north-1 --json --question "How long should I rest between sets for muscle growth?"
 ```
 
-> Hypertrophy can be achieved across a wide spectrum of rest interval ranges. `[doi:10.3389/fspor.2024.1429789#40]`
+> Rest intervals longer than 60 seconds appear to provide a small benefit for muscle hypertrophy compared to shorter durations. `[doi:10.3389/fspor.2024.1429789#3]`
 
-> However, there is a small benefit to employing longer inter-set rest intervals compared to shorter ones. `[doi:10.3389/fspor.2024.1429789#40]`
+> The advantage of longer rest periods may be mediated by preservation of volume load during training, since short rest periods of 60 seconds or less appreciably reduce the number of repetitions performed across multiple sets. `[doi:10.3389/fspor.2024.1429789#35]`
 
-> Specifically, rest intervals greater than 60 seconds show a small hypertrophic advantage, perhaps because longer rest periods preserve your volume load—the total number of repetitions you can complete across multiple sets. `[doi:10.3389/fspor.2024.1429789#3]` `[doi:10.3389/fspor.2024.1429789#35]`
+> For the arms and legs specifically, longer rest intervals showed a small hypertrophic benefit, though the difference was not large. `[doi:10.3389/fspor.2024.1429789#33]`
 
-> For your arms and legs, the effect slightly favors longer rest periods. `[doi:10.3389/fspor.2024.1429789#33]`
-
-> However, the evidence suggests no appreciable additional benefit to resting more than 90 seconds between sets. `[doi:10.3389/fspor.2024.1429789#40]`
-
-> Whether you train to failure or stop short of it does not meaningfully change this relationship. `[doi:10.3389/fspor.2024.1429789#40]`
-
-> These findings differ from older National Strength and Conditioning Association recommendations, which prescribed relatively short rest periods of 30–90 seconds for hypertrophy. `[doi:10.3389/fspor.2024.1429789#40]`
+> However, the current evidence remains uncertain as to whether resting more than 90 seconds between sets further enhances hypertrophic adaptations, and hypertrophy can be achieved across a wide spectrum of rest interval ranges. `[doi:10.3389/fspor.2024.1429789#40]`
 
 **Cited paper**
 
@@ -55,34 +49,30 @@ uv run python scripts/ask.py --region eu-north-1 --json --question "How long sho
 uv run python scripts/ask.py --region eu-north-1 --json --question "Do I need heavy weights to build muscle, or do light weights work too?"
 ```
 
-> Similar muscle growth can be achieved across a wide spectrum of loading ranges. `[doi:10.3390/sports9020032#35]`
+> Similar muscle hypertrophy can be achieved across a wide spectrum of loading ranges from approximately 30% to 90% of 1RM. `[doi:10.3390/ijerph182111237#3]`
 
-> Research indicates no difference in whole muscle hypertrophy between high loads (>60% 1RM) versus low loads (<60% 1RM), with a trivial effect size difference of 0.03. `[doi:10.3390/sports9020032#13]`
+> A meta-analysis found no difference in whole muscle hypertrophy between high loads (>60% 1RM) versus low loads (<60% 1RM), with a trivial effect size difference of 0.03. `[doi:10.3390/sports9020032#13]`
 
-> This finding holds true independent of body region for both upper and lower body musculature. `[doi:10.3390/sports9020032#13]`
+> When low-load training is performed to failure, it produces greater hypertrophy than low-load training not performed to failure. `[doi:10.3390/ijerph182111237#32]`
 
-> However, from a practical standpoint, moderate loads provide the most efficient means to achieve muscle development. `[doi:10.3390/sports9020032#35]`
+> From a practical standpoint, moderate loads may be preferable because light-load training requires many more repetitions and causes greater discomfort, which can negatively impact adherence, while heavy loads require more sets to achieve comparable hypertrophy and increase joint stress. `[doi:10.3390/sports9020032#35]`
 
-> Light load training requires performing many more repetitions, which increases total training time, and tends to cause greater metabolic discomfort that can negatively impact adherence. `[doi:10.3390/sports9020032#35]`
-
-> Heavy load training requires more sets to achieve comparable hypertrophy to moderate loads, which is inefficient and increases joint-related stresses. `[doi:10.3390/sports9020032#35]`
-
-> Alternating periods with low, moderate, and high loads appears to be a good strategy to ensure continued adaptive processes. `[doi:10.3390/ijerph182111237#37]`
+> Loads below 30% 1RM appear to be ineffective for muscle hypertrophy even when performed to failure. `[doi:10.3390/ijerph182111237#37]`
 
 **Cited papers**
 
-- Schoenfeld BJ (2021). *Loading Recommendations for Muscle Strength, Hypertrophy, and Local Endurance: A Re-Examination of the Repetition Continuum*. [10.3390/sports9020032](https://doi.org/10.3390/sports9020032)
 - Lacio M (2021). *Effects of Resistance Training Performed with Different Loads in Untrained and Trained Male Adult Individuals on Maximal Strength and Muscle Hypertrophy: A Systematic Review*. [10.3390/ijerph182111237](https://doi.org/10.3390/ijerph182111237)
+- Schoenfeld BJ (2021). *Loading Recommendations for Muscle Strength, Hypertrophy, and Local Endurance: A Re-Examination of the Repetition Continuum*. [10.3390/sports9020032](https://doi.org/10.3390/sports9020032)
 
-## What did I lift on the incline bench press on 1 April 2024?
+## What did I lift on the incline dumbbell bench press on 1 April 2024?
 
 This session is one of the ten samples in this repository.
 
 ```sh
-uv run python scripts/ask.py --region eu-north-1 --json --question "What did I lift on the incline bench press on 1 April 2024?"
+uv run python scripts/ask.py --region eu-north-1 --json --question "What did I lift on the incline dumbbell bench press on 1 April 2024?"
 ```
 
-> On 1 April 2024, you performed Incline Bench Press (Dumbbell) with four sets: 55×10@8, 55×10@9, 55×10@10, and 55×7. `[hevy:a3a720b8-4077-482b-bc2f-492d8728a687]`
+> On 2024-04-01, you performed four sets of Incline Bench Press (Dumbbell): 55×10 at RPE 8, 55×10 at RPE 9, 55×10 at RPE 10, and 55×7. `[hevy:a3a720b8-4077-482b-bc2f-492d8728a687]`
 
 > Your best set was 55×10, which corresponded to an estimated one-rep max of 73.5 kg. `[hevy:a3a720b8-4077-482b-bc2f-492d8728a687]`
 
@@ -98,6 +88,4 @@ uv run python scripts/ask.py --region eu-north-1 --json --question "How many cal
 
 > I don't have evidence for that.
 
-> Nutrition beyond protein intake is out of scope.
-
-nearest passage: one log session, hidden
+This is a refusal: the coach has no evidence about calories. It also returns the nearest passages it found, which are not shown here.
