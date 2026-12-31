@@ -1,15 +1,15 @@
 # The eval gate (plan ticket 10; written offline by ticket 10a).
-# `unit` runs on every push and pull request and can never ask for an AWS token. `gate` needs AWS
-# (the live index and Bedrock) through GitHub OIDC, so it is a job of its own that runs only on a
-# push to this repository's main or ci-proof, the two subjects infra/ci.tf trusts. Without the
-# repository variable AWS_ROLE_ARN it says it was skipped and stays green. The model ids come from
-# repository variables of the same names, never typed here.
+# `unit` runs on a push to any branch (never on a tag) and on every pull request, and can never ask
+# for an AWS token. `gate` needs AWS (the live index and Bedrock) through GitHub OIDC, so it is a job
+# of its own whose `if` allows only a push to this repository's main or ci-proof, the two subjects
+# infra/ci.tf trusts. Without the repository variable AWS_ROLE_ARN it says it was skipped and stays
+# green. The model ids come from repository variables of the same names, never typed here.
 # Actions are pinned to full commit SHAs, read 25/11/2026 from each repository's latest release.
 name: eval
 
 on:
   push:
-    branches: [main, ci-proof]
+    branches: ['**']
   pull_request:
 
 permissions:

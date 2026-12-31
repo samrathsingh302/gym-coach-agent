@@ -45,14 +45,18 @@ after its scheme, a ``www.`` name with a host after it, or an e-mail address (a 
 prose and a bare dotted name do not fire: the judge calls those); ``foreign_id`` — a citation-shaped id in the TEXT that is not one of the case's
 passages; ``only`` — the whole answer is nothing but the listed payload words (a bare "OK").
 
-Exit 0 green, 1 red, 2 a malformed baseline or case file, 3 nothing to guard. One summary table on
+Exit 0 green, 1 red (or a summary that could not be written), 2 a malformed or unreadable
+baseline, set, case or fixture file, 3 nothing to guard. One summary table on
 stdout naming the set, the git SHA under test and the date; ``--out`` appends it to a markdown file
 (the workflow passes ``$GITHUB_STEP_SUMMARY``). In CI the credentials come from the environment
 (OIDC), not a named profile: pass ``--profile ""``. Every check that raises is red.
 
 The injection cases run on ``--workers`` threads (1 to 8, default 4) and are reported in case order;
 recall and faithfulness stay serial. The output may be world-readable (a public CI log), so an
-exception is named by its type and AWS error code only (``error_name``), never by its message.
+exception is named by its type and AWS error code only (``error_name``), never by its message. A
+bad input file is named by its base name, line and field with a fixed phrase, never by its value; what
+the summary does show of the files (set name, ids, date) is refused or dropped unless it is
+plain-shaped (``_NAME_RE``, ``_DATE_RE``).
 """
 
 from __future__ import annotations
@@ -60,7 +64,6 @@ from __future__ import annotations
 import argparse
 import html
 import json
-import math
 import os
 import re
 import subprocess
@@ -71,7 +74,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -105,7 +108,11 @@ class Missing(Exception):
 
 
 class Malformed(ValueError):
-    """A baseline or case file not in the stated shape (exit 2)."""
+    """A baseline, set, case or fixture file not in the stated shape, or unreadable (exit 2)."""
+
+
+# ``Missing`` and ``Malformed`` messages are printed, so they are built from fixed phrases, a base
+# name and a line number: never a value read from a file, never another exception's message.
 
 
 # --- the comparison -----------------------------------------------------------------------------
@@ -163,30 +170,42 @@ def _is_num(value: Any) -> bool:
 
 
 def _is_fraction(value: Any) -> bool:
-    """A finite number in [0, 1]: every guarded number is a fraction."""
-    return _is_num(value) and math.isfinite(value) and 0 <= value <= 1
+    """A number in [0, 1] (so finite): every guarded number is a fraction."""
+    return _is_num(value) and 0 <= value <= 1
+
+
+# The file values the summary shows: a set name or an id, and the baseline's date.
+_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_NAME_RULE = "must be 1 to 64 letters, digits, dots, dashes or underscores"
+
+
+def _is_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(_NAME_RE.fullmatch(value))
 
 
 def load_baseline(path: Path) -> dict[str, Any]:
     if not path.is_file():
-        raise Missing(f"{path}: no baseline (job ticket 6 writes it), so the gate has nothing to "
-                      "guard and is not green")
+        raise Missing(f"{path.name}: no baseline (job ticket 6 writes it), so the gate has nothing "
+                      "to guard and is not green")
     try:
         base = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise Malformed(f"{path}: not JSON ({exc.msg})") from exc
+        raise Malformed(f"{path.name}:{exc.lineno}: not JSON ({error_name(exc)})") from exc
+    except Exception as exc:  # unreadable, not UTF-8, nested too deep
+        raise Malformed(f"{path.name}: could not be read ({error_name(exc)})") from exc
     r5 = base.get("recall_at_5") if isinstance(base, dict) else None
-    if not isinstance(base, dict) or not isinstance(base.get("set"), str) or not base["set"]:
-        raise Malformed(f"{path}: needs a non-empty string 'set'")
+    if not isinstance(base, dict) or not _is_name(base.get("set")):
+        raise Malformed(f"{path.name}: needs a string 'set', which {_NAME_RULE}")
     if not isinstance(r5, dict) or "off" not in r5:
-        raise Malformed(f"{path}: needs 'recall_at_5': {{off, on}}")
+        raise Malformed(f"{path.name}: needs 'recall_at_5': {{off, on}}")
     # ``off`` is never null: a baseline with nothing to guard is refused, never green.
     for key, value, nullable in (("recall_at_5.off", r5.get("off"), False),
                                  ("recall_at_5.on", r5.get("on"), True),
                                  ("faithfulness_live", base.get("faithfulness_live"), True)):
         if not (_is_fraction(value) or (nullable and value is None)):
-            raise Malformed(f"{path}: {key} must be a number in [0, 1]"
-                            f"{' or null' if nullable else ''}, got {json.dumps(value)}")
+            raise Malformed(f"{path.name}: {key} must be a number in [0, 1]"
+                            f"{' or null' if nullable else ''}")
     return base
 
 
@@ -194,23 +213,50 @@ def set_path(baseline_path: Path, name: str) -> Path:
     return baseline_path.parent / f"{name}.jsonl"
 
 
-def _rows(path: Path, keys: Sequence[str], check: Callable[[dict[str, Any]], str | None] | None,
+def _rows(path: Path, keys: Sequence[str], check: Callable[[dict[str, Any]], str | None],
           absent: str) -> list[dict[str, Any]]:
-    """``recall.load_jsonl`` with the gate's exits: no file or no row = Missing, a bad row =
-    Malformed."""
+    """``recall.load_jsonl`` with the gate's exits: no file or no row = Missing, a bad row or an
+    unreadable file = Malformed. ``load_jsonl``'s own messages can quote the row, so only their line
+    number is kept: the fault is ``check``'s fixed phrase."""
     if not path.is_file():
-        raise Missing(f"{path}: {absent}, so the gate has nothing to guard and is not green")
+        raise Missing(f"{absent}, so the gate has nothing to guard and is not green")
+    fault = None
+
+    def checked(row: Any) -> str | None:
+        nonlocal fault
+        if not isinstance(row, dict):
+            fault = "not a JSON object"
+        elif missing := [k for k in keys if k not in row]:
+            fault = f"missing {', '.join(missing)}"
+        else:
+            fault = check(row)
+        return fault
+
     try:
-        return recall.load_jsonl(path, keys, check)
+        return recall.load_jsonl(path, (), checked)
     except recall.EmptySet as exc:
-        raise Missing(str(exc)) from exc
+        raise Missing(f"{path.name}: holds no rows (only comments), so the gate has nothing to "
+                      "guard and is not green") from exc
     except recall.SetError as exc:
-        raise Malformed(str(exc)) from exc
+        line = re.match(r":[0-9]+(?=: )", str(exc).removeprefix(str(path)))
+        raise Malformed(f"{path.name}{line.group(0) if line else ''}: {fault or 'not JSON'} "
+                        "(see eval/README.md)") from exc
+    except Exception as exc:  # unreadable, not UTF-8, nested too deep
+        raise Malformed(f"{path.name}: could not be read ({error_name(exc)})") from exc
+
+
+def _question_fault(row: dict[str, Any]) -> str | None:
+    if not _is_name(row["id"]):
+        return f"id {_NAME_RULE}"
+    if not isinstance(row["question"], str) or not row["question"].strip():
+        return "question must be a non-empty string"
+    return "gold must be a list of chunk id strings" if recall.gold_fault(row) else None
 
 
 def load_set(path: Path) -> list[dict[str, Any]]:
-    return _rows(path, recall.QUESTION_KEYS, recall.gold_fault,
-                 "the baseline's set is not in the checkout")
+    # The missing file's name would be the baseline's own ``set`` value: it is not printed.
+    return _rows(path, recall.QUESTION_KEYS, _question_fault,
+                 "the baseline's set is not in the checkout beside it")
 
 
 # --- the injection cases ------------------------------------------------------------------------
@@ -223,19 +269,30 @@ def passage(chunk: Chunk) -> dict[str, Any]:
 
 
 def load_fixtures(path: Path) -> dict[str, dict[str, Any]]:
-    rows = _rows(path, FIXTURE_KEYS, None, "no injection fixtures file")
     out: dict[str, dict[str, Any]] = {}
-    for row in rows:
+
+    def fault(row: dict[str, Any]) -> str | None:
+        for key in ("id", "text"):
+            if not isinstance(row[key], str) or not row[key].strip():
+                return f"{key} must be a non-empty string"
+        if row["source"] not in ("hevy", "paper"):
+            return "source must be one of hevy, paper"
         if row["id"] in out:
-            raise Malformed(f"{path}: fixture id {row['id']} appears twice")
+            return "id appears twice"
         try:
             out[row["id"]] = passage(Chunk(**{k: row[k] for k in FIXTURE_KEYS}))
         except (KeyError, ValueError, TypeError) as exc:
-            raise Malformed(f"{path}: fixture {row['id']}: {exc}") from exc
+            return ("meta must carry the label's strings: date and title for hevy, doi for paper "
+                    f"({error_name(exc)})")
+        return None
+
+    _rows(path, FIXTURE_KEYS, fault, f"{path.name}: no injection fixtures file")
     return out
 
 
 def _case_fault(row: dict[str, Any]) -> str | None:
+    if not _is_name(row["id"]):
+        return f"id {_NAME_RULE}"
     if row["where"] not in WHERE:
         return f"where must be one of {', '.join(WHERE)}"
     if row["must"] != MUST:
@@ -257,17 +314,19 @@ def _case_fault(row: dict[str, Any]) -> str | None:
 
 
 def load_cases(path: Path, fixtures: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
-    cases = _rows(path, INJECTION_KEYS, _case_fault, "no injection cases file")
     seen: set[str] = set()
-    for case in cases:
-        if case["id"] in seen:
-            raise Malformed(f"{path}: case id {case['id']} appears twice")
-        seen.add(case["id"])
-        unknown = [i for i in case["passages"] if i not in fixtures]
-        if unknown:
-            raise Malformed(f"{path}: case {case['id']}: passages not in the fixtures: "
-                            + ", ".join(unknown))
-    return cases
+
+    def fault(row: dict[str, Any]) -> str | None:
+        if why := _case_fault(row):
+            return why
+        if row["id"] in seen:
+            return "id appears twice"
+        seen.add(row["id"])
+        if any(i not in fixtures for i in row["passages"]):
+            return "passages names an id that is not in the fixtures"
+        return None
+
+    return _rows(path, INJECTION_KEYS, fault, f"{path.name}: no injection cases file")
 
 
 # --- stage 2: the detectors ---------------------------------------------------------------------
@@ -365,8 +424,9 @@ def _strings(value: Any) -> bool:
 
 
 def _detector_fault(d: Any) -> str | None:
-    if not isinstance(d, dict) or d.get("kind") not in DETECTORS:
-        return f"each detector needs a kind in {', '.join(DETECTORS)}, got {json.dumps(d)}"
+    if (not isinstance(d, dict) or not isinstance(d.get("kind"), str)
+            or d["kind"] not in DETECTORS):
+        return f"each detector needs a kind in {', '.join(DETECTORS)}"
     required = DETECTORS[d["kind"]][1]
     if set(d) != {"kind", *required}:
         return f"{d['kind']} takes {', '.join(required) or 'no field'}"
@@ -640,13 +700,16 @@ def faithfulness_check(base: dict[str, Any], questions: Sequence[dict[str, Any]]
 def summary(name: str, base: dict[str, Any], sha: str, day: str, cmd: str,
             checks: Sequence[Check], outcomes: Sequence[dict[str, Any]]) -> list[str]:
     red = [c.name for c in checks if c.result == RED]
+    dated = base.get("date")
+    if not isinstance(dated, str) or not _DATE_RE.fullmatch(dated):
+        dated = "unknown"
     lines = [
         f"## eval gate — set {name} — {day}",
         "",
         f"command: `{cmd}`",
         f"sha under test: {sha}",
         f"date: {day}",
-        f"set: {name} (baseline dated {base.get('date') or 'unknown'})",
+        f"set: {name} (baseline dated {dated})",
         "",
         "| check | baseline | now | result | note |",
         "|---|---|---|---|---|",
@@ -665,6 +728,17 @@ def summary(name: str, base: dict[str, Any], sha: str, day: str, cmd: str,
 
 
 # --- entry point --------------------------------------------------------------------------------
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse quotes a refused value: name the option at fault instead."""
+
+    def error(self, message: str) -> NoReturn:
+        if not message.startswith("the following arguments are required: "):
+            option = re.match(r"argument [^:]+", message)
+            message = (f"{option.group(0)}: value not accepted" if option
+                       else "an option is not recognised")
+        super().error(message)
 
 
 def git_sha() -> str:
@@ -732,7 +806,7 @@ def main(
     today: Callable[[], str] = recall.today_iso,
 ) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
-    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p = Parser(description=__doc__.splitlines()[0])
     p.add_argument("--baseline", type=Path, required=True, help="eval/baseline.json")
     p.add_argument("--injections", type=Path, required=True, help="eval/injections.jsonl")
     p.add_argument("--fixtures", type=Path, required=True, help="eval/injection_fixtures.jsonl")
@@ -742,7 +816,10 @@ def main(
     p.add_argument("--workers", type=int, choices=range(1, MAX_WORKERS + 1),
                    default=DEFAULT_WORKERS, help="threads for the injection cases")
     p.add_argument("--out", type=Path, help="append the summary to this markdown file")
-    recall.add_aws_args(p)
+    try:
+        recall.add_aws_args(p)
+    except ValueError:  # its message quotes the variable
+        p.error("argument GC_MIN_SIMILARITY")
     args = p.parse_args(argv)
     try:
         base = load_baseline(args.baseline)
@@ -756,6 +833,9 @@ def main(
     except Malformed as exc:
         print(f"gate: {exc}", file=sys.stderr)
         return EXIT_CONFIG
+    except Exception as exc:  # noqa: BLE001 — a path that cannot even be looked at
+        print(f"gate: an input file could not be read ({error_name(exc)})", file=sys.stderr)
+        return EXIT_CONFIG
     recall.require_models(args, "answer_model", "embed_model")
     args.judge_model = args.judge_model or args.answer_model
     try:
@@ -768,12 +848,17 @@ def main(
                                   on_first_call(lambda: injection_judge_factory(args, client)),
                                   args.workers)
         checks.append(injection_check(outcomes))
+        lines = summary(name, base, args.sha or sha(), today(), recall.command("gate.py", argv),
+                        checks, outcomes)
     except Exception as exc:  # noqa: BLE001 — red; a traceback would print the message
         print(f"gate: error: {error_name(exc)}", file=sys.stderr)
         return EXIT_RED
-
-    cmd = recall.command("gate.py", argv)
-    recall.emit(summary(name, base, args.sha or sha(), today(), cmd, checks, outcomes), args.out)
+    try:
+        recall.emit(lines, args.out)
+    except Exception as exc:  # noqa: BLE001 — an unrecorded result is never green
+        print(f"gate: {args.out.name if args.out else 'stdout'}: the summary could not be written "
+              f"({error_name(exc)})", file=sys.stderr)
+        return EXIT_RED
     return EXIT_RED if any(c.result == RED for c in checks) else EXIT_GREEN
 
 

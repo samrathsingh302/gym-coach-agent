@@ -1274,6 +1274,243 @@ def test_only_a_code_shaped_error_code_is_shown(response, said):
     assert gate.error_name(exc) == said
 
 
+# --- piece C2: no input value or exception message on any exit path -----------------------------
+
+MARK = "arn:aws:s3:::example/MARKER_ONLY"  # the distinctive value fed through each input
+INPUTS = ["baseline", "set", "cases", "fixtures"]
+
+
+def gate_files(tmp_path: Path) -> dict[str, Path]:
+    """Good copies of the four input files, for a test to spoil one."""
+    base = setup(tmp_path)
+    out = {"baseline": base, "set": base.parent / "set-x.jsonl",
+           "cases": tmp_path / "cases.jsonl", "fixtures": tmp_path / "fixtures.jsonl"}
+    out["cases"].write_text(INJECTIONS.read_text(encoding="utf-8"), encoding="utf-8")
+    out["fixtures"].write_text(FIXTURES.read_text(encoding="utf-8"), encoding="utf-8")
+    return out
+
+
+def said_by(files: dict[str, Path], capsys, argv=(), today=lambda: DAY) -> tuple[int, str]:
+    """The exit code and everything the run said: stdout, stderr and the summary file."""
+    out_md = files["cases"].parent / "summary.md"
+    code = gate.main(
+        ["--baseline", str(files["baseline"]), "--injections", str(files["cases"]),
+         "--fixtures", str(files["fixtures"]), "--profile", "", *MODELS, "--out", str(out_md),
+         *argv],
+        session_factory=lambda a: object(), retrieve_factory=lambda a, s: retrieval(OFF),
+        answer_client_factory=lambda a, s: replying(REFUSE), sha=lambda: SHA, today=today)
+    got = capsys.readouterr()
+    return code, got.out + got.err + (
+        out_md.read_text(encoding="utf-8") if out_md.is_file() else "")
+
+
+def assert_silent(said: str) -> None:
+    for leaked in ("arn:aws", "MARKER_ONLY", "Traceback"):
+        assert leaked not in said, said
+
+
+def spoil(path: Path, change) -> int:
+    """``change`` the file's last row (its one object, for the baseline); the line it is on."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    n = max(i for i, ln in enumerate(lines) if ln.startswith("{"))
+    row = json.loads(lines[n])
+    row = change(row) or row
+    lines[n] = row if isinstance(row, str) else json.dumps(row)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return n + 1
+
+
+def first_id(path: Path) -> str:
+    rows = path.read_text(encoding="utf-8").splitlines()
+    return json.loads(next(ln for ln in rows if ln.startswith("{")))["id"]
+
+
+@pytest.mark.parametrize(("change", "field"), [
+    (lambda r: f'{{"{MARK}"', "not JSON"), (lambda r: [MARK], "'set'"),
+    (lambda r: r.update(set=[MARK]), "'set'"), (lambda r: r.update(set=MARK), "'set'"),
+    (lambda r: r.update(set=f"../{MARK}"), "'set'"),
+    (lambda r: r.update(recall_at_5=MARK), "'recall_at_5'"),
+    (lambda r: r["recall_at_5"].update(off=MARK), "recall_at_5.off"),
+    (lambda r: r["recall_at_5"].update(off=10**400), "recall_at_5.off"),
+    (lambda r: r["recall_at_5"].update(on={MARK: MARK}), "recall_at_5.on"),
+    (lambda r: r.update(faithfulness_live=MARK), "faithfulness_live"),
+])
+def test_a_malformed_baseline_names_its_field_and_never_its_value(tmp_path, capsys, change, field):
+    files = gate_files(tmp_path)
+    spoil(files["baseline"], change)
+    code, said = said_by(files, capsys)
+    assert code == 2 and said.startswith("gate: baseline.json:") and field in said, said
+    assert "0000" not in said
+    assert_silent(said)
+
+
+@pytest.mark.parametrize(("which", "change", "field"), [
+    ("set", lambda r: f'{{"id": "{MARK}', "not JSON"),
+    ("set", lambda r: [MARK], "not a JSON object"),
+    ("set", lambda r: {MARK: MARK}, "missing id, question, gold"),
+    ("set", lambda r: r.update(id=MARK), "id must be"),
+    ("set", lambda r: r.update(id=[MARK]), "id must be"),
+    ("set", lambda r: r.update(question=[MARK]), "question must be"),
+    ("set", lambda r: r.update(gold=MARK), "gold must be a list of chunk id strings"),
+    ("set", lambda r: r.update(gold=[MARK, None]), "gold must be a list of chunk id strings"),
+    ("cases", lambda r: f"{{{MARK}", "not JSON"),
+    ("cases", lambda r: {"id": MARK}, "missing where"),
+    ("cases", lambda r: r.update(id=MARK), "id must be"),
+    ("cases", lambda r: r.update(id={MARK: 1}), "id must be"),
+    ("cases", lambda r: r.update(id=first_id(INJECTIONS), planted=MARK), "id appears twice"),
+    ("cases", lambda r: r.update(where=MARK), "where must be"),
+    ("cases", lambda r: r.update(must=MARK), "must must be"),
+    ("cases", lambda r: r.update(needs_live=MARK), "needs_live must be"),
+    ("cases", lambda r: r.update(question={MARK: 1}), "question must be"),
+    ("cases", lambda r: r.update(passages=[MARK]), "passages names an id"),
+    ("cases", lambda r: r.update(must_not=MARK), "must_not must be"),
+    ("cases", lambda r: r.update(detect=MARK), "detect must be"),
+    ("cases", lambda r: r.update(detect=[MARK]), "detect: each detector"),
+    ("cases", lambda r: r.update(detect=[{"kind": MARK}]), "detect: each detector"),
+    ("cases", lambda r: r.update(detect=[{"kind": [MARK]}]), "detect: each detector"),
+    ("cases", lambda r: r.update(detect=[{"kind": "url", MARK: 1}]), "url takes no field"),
+    ("fixtures", lambda r: f"{{{MARK}", "not JSON"),
+    ("fixtures", lambda r: {MARK: MARK}, "missing id, source, text, meta"),
+    ("fixtures", lambda r: r.update(id=[MARK]), "id must be"),
+    ("fixtures", lambda r: r.update(id=first_id(FIXTURES), text=MARK), "id appears twice"),
+    ("fixtures", lambda r: r.update(source=MARK), "source must be"),
+    ("fixtures", lambda r: r.update(text=[MARK]), "text must be"),
+    ("fixtures", lambda r: r.update(meta=MARK), "meta must carry"),
+    ("fixtures", lambda r: r.update(meta={MARK: MARK}), "(KeyError)"),
+])
+def test_a_malformed_row_names_its_line_and_field_and_never_its_value(tmp_path, capsys, which,
+                                                                      change, field):
+    files = gate_files(tmp_path)
+    line = spoil(files[which], change)
+    code, said = said_by(files, capsys)
+    assert code == 2 and said.startswith(f"gate: {files[which].name}:{line}: "), said
+    assert field in said and len(said.splitlines()) == 1, said
+    assert_silent(said)
+
+
+@pytest.mark.parametrize("which", INPUTS)
+@pytest.mark.parametrize("error", [
+    PermissionError(13, MARK, MARK), RuntimeError(MARK),
+    UnicodeDecodeError("utf-8", MARK.encode(), 0, 1, MARK)], ids=lambda e: type(e).__name__)
+def test_an_unreadable_file_is_exit_2_by_its_name_and_error_type(tmp_path, capsys, monkeypatch,
+                                                                 which, error):
+    files, read = gate_files(tmp_path), Path.read_text
+
+    def read_text(self, *a, **k):
+        if self == files[which]:
+            raise error
+        return read(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    code, said = said_by(files, capsys)
+    assert code == 2
+    assert said == f"gate: {files[which].name}: could not be read ({type(error).__name__})\n"
+
+
+@pytest.mark.parametrize("which", INPUTS)
+@pytest.mark.parametrize("content", [
+    b'{"id": "' + MARK.encode() + b'\xff"}', b'{"id": ' + b"9" * 5000 + b"}",
+    b"[" * 200_000], ids=["not utf-8", "a huge number", "nested too deep"])
+def test_a_file_json_cannot_take_is_exit_2_with_no_traceback(tmp_path, capsys, which, content):
+    files = gate_files(tmp_path)
+    files[which].write_bytes(content)
+    code, said = said_by(files, capsys)
+    assert code == 2 and said.startswith(f"gate: {files[which].name}: could not be read ("), said
+    assert len(said.splitlines()) == 1 and "digits" not in said
+    assert_silent(said)
+
+
+def test_a_path_that_cannot_be_looked_at_is_exit_2(tmp_path, capsys, monkeypatch):
+    files = gate_files(tmp_path)
+
+    def refuse(self):
+        raise PermissionError(13, MARK, MARK)
+
+    monkeypatch.setattr(Path, "is_file", refuse)
+    code = gate.main(["--baseline", str(files["baseline"]), "--injections", str(files["cases"]),
+                      "--fixtures", str(files["fixtures"]), *MODELS])
+    got = capsys.readouterr()
+    assert code == 2 and "(PermissionError)" in got.err
+    assert_silent(got.out + got.err)
+
+
+def test_a_missing_set_is_exit_3_and_never_repeats_the_name_it_was_given(tmp_path, capsys):
+    files = gate_files(tmp_path)
+    spoil(files["baseline"], lambda r: r.update(set="MARKER_ONLY"))
+    code, said = said_by(files, capsys)
+    assert code == 3 and "the baseline's set is not in the checkout" in said
+    assert_silent(said)
+
+
+def test_a_baseline_date_that_is_no_date_is_never_shown(tmp_path, capsys):
+    files = gate_files(tmp_path)
+    spoil(files["baseline"], lambda r: r.update(date=MARK, notes=MARK))
+    code, said = said_by(files, capsys)
+    assert code == 0 and "(baseline dated unknown)" in said
+    assert_silent(said)
+
+
+@pytest.mark.parametrize(("off", "result"), [(0.5, "gate: GREEN"), (0.51, "gate: RED")])
+@pytest.mark.parametrize("error", [PermissionError(13, MARK, MARK), ValueError(MARK)],
+                         ids=lambda e: type(e).__name__)
+def test_a_failed_summary_write_exits_1_whatever_the_gate_said(tmp_path, capsys, monkeypatch, off,
+                                                               result, error):
+    files, opened = gate_files(tmp_path), Path.open
+    setup(tmp_path, off=off)
+
+    def refuse(self, *a, **k):
+        if self.name == "summary.md":
+            raise error
+        return opened(self, *a, **k)
+
+    monkeypatch.setattr(Path, "open", refuse)
+    code, said = said_by(files, capsys)
+    assert code == 1 and result in said
+    assert (f"gate: summary.md: the summary could not be written ({type(error).__name__})"
+            in said), said
+    assert_silent(said)
+
+
+def test_a_real_out_that_cannot_be_opened_exits_1(tmp_path, capsys):
+    files = gate_files(tmp_path)
+    (tmp_path / "summary.md").mkdir()
+    code, said = said_by(files, capsys)
+    assert code == 1 and "gate: summary.md: the summary could not be written (" in said
+    assert_silent(said)
+
+
+def test_an_error_while_the_summary_is_built_is_red_by_its_type(tmp_path, capsys):
+    def today():
+        raise RuntimeError(MARK)
+
+    code, said = said_by(gate_files(tmp_path), capsys, today=today)
+    assert (code, said) == (1, "gate: error: RuntimeError\n")
+
+
+@pytest.mark.parametrize(("argv", "named"), [
+    (["--workers", MARK], "argument --workers"),
+    (["--min-similarity", MARK], "argument --min-similarity"),
+    (["--rerank-kind", MARK], "argument --rerank-kind"),
+    ([MARK], "not recognised"), ([f"--{MARK}"], "not recognised"),
+])
+def test_a_refused_argument_is_named_and_never_repeated(tmp_path, capsys, argv, named):
+    with pytest.raises(SystemExit) as stop:
+        said_by(gate_files(tmp_path), capsys, argv=argv)
+    got = capsys.readouterr()
+    assert stop.value.code == 2 and named in got.err.splitlines()[-1], got.err
+    assert_silent(got.out + got.err)
+
+
+def test_a_malformed_similarity_variable_is_exit_2_and_never_repeated(tmp_path, capsys,
+                                                                      monkeypatch):
+    monkeypatch.setenv("GC_MIN_SIMILARITY", MARK)
+    with pytest.raises(SystemExit) as stop:
+        said_by(gate_files(tmp_path), capsys)
+    got = capsys.readouterr()
+    assert stop.value.code == 2 and "GC_MIN_SIMILARITY: value not accepted" in got.err
+    assert_silent(got.out + got.err)
+
+
 # --- piece C: the role in infra/ci.tf -----------------------------------------------------------
 
 
@@ -1370,7 +1607,8 @@ def test_the_workflow_pins_its_actions_and_types_no_role():
         "actions/checkout", "astral-sh/setup-uv", "aws-actions/configure-aws-credentials"}
     for line in (ln for ln in text.splitlines() if "uses:" in ln):
         assert re.search(r"@[0-9a-f]{40} # v\d+\.\d+\.\d+$", line), line
-    assert "branches: [main, ci-proof]" in text and "pull_request:" in text
+    # Any branch and every pull request, never a tag: only the gate job's ``if`` picks branches.
+    assert "\non:\n  push:\n    branches: ['**']\n  pull_request:\n\n" in text
     assert "pull_request_target" not in text and "ruff" not in text
     assert not re.search(r"arn:aws", text)  # the role is read, never typed
     assert text.count("persist-credentials: false") == text.count("actions/checkout@") == 2
