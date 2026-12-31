@@ -11,7 +11,7 @@ Checks, in order; a REFUSED line stops the run before anything else is called (e
      ``credits: UNKNOWN (console)`` and requires ``--credits-usd`` typed from ledger item 1091;
      a balance the API did return always decides over a typed one. A figure counts only as a
      finite number >= 0; anything less than USD 50, or unusable, is refused (SPEC section 6).
-  3. Bedrock: the exact ids of Claude Haiku 5.5 (EU geo inference profile) and Titan Text
+  3. Bedrock: the exact ids of Claude Haiku 4.5 (EU geo inference profile) and Titan Text
      Embeddings V2 (in-region, on demand), READ from list calls - no invoke, nothing typed.
   4. The ``s3vectors`` client exists in the installed boto3 and ``list_vector_buckets`` answers.
   5. The Terraform state bucket exists, is this account's, is versioned and blocks all public
@@ -81,7 +81,7 @@ def _error_code(exc: Exception) -> str:
 
 
 def find_answer_profile(bedrock: Any) -> tuple[dict | None, str]:
-    """The one ACTIVE system-defined EU geo profile for Claude Haiku 5.5: ``(summary, detail)``."""
+    """The one ACTIVE system-defined EU geo profile for Claude Haiku 4.5: ``(summary, detail)``."""
     profiles: list[dict] = []
     kwargs: dict[str, Any] = {"typeEquals": "SYSTEM_DEFINED"}
     try:
