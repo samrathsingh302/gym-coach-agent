@@ -54,7 +54,8 @@ def test_a_fully_cited_answer_passes_with_only_the_ids_it_used():
     assert out["nearest"] == [] and len(bedrock.converse_calls) == 1
     call = bedrock.converse_calls[0]
     assert call["system"] == [{"text": SYSTEM_PROMPT}]
-    assert call["inferenceConfig"] == {"maxTokens": 1500} and "toolConfig" not in call
+    assert call["inferenceConfig"] == {"maxTokens": 1500, "temperature": 0}
+    assert "toolConfig" not in call
 
 
 def test_an_uncited_sentence_gets_one_regeneration_then_a_refusal_with_nearest():
@@ -403,6 +404,7 @@ def test_an_unsupported_coaching_refusal_over_both_sources_is_asked_once_more():
     again = calls[1]["messages"]
     assert [m["role"] for m in again] == ["user", "assistant", "user"]
     assert again[1]["content"][0]["text"] == UNSUPPORTED
+    assert [c["inferenceConfig"]["temperature"] for c in calls] == [0, 0]
     said = again[2]["content"][0]["text"]
     assert said == second_look_message(_retrieved(S1, P1, P2)["passages"])
     assert "hold 1 of their training sessions and 2 research passages" in said

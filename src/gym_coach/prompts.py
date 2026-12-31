@@ -88,9 +88,12 @@ it. Set it for "coaching" too, and never swap an exercise for a similar one.
 logged_lifts: set it whenever you set exercise. The message lists every lift in their log, as \
 data. Copy from it, exactly, each name that IS the lift asked about, knowing gym short forms and \
 everyday names. Go through the whole list. A general name ("squats", "lateral raises", "bench") \
-takes every logged variant of that movement, whatever equipment, grip or angle the list adds; a \
-name that says the equipment, angle or position takes only the variants that agree with all of \
-it; two lifts asked about take the names of both. Sharing words is not enough: \
+takes every logged variant of that movement, whatever equipment, grip or angle the list adds, so \
+"bench" takes an incline bench press when that is the bench press they log. A name that says some \
+of the equipment, angle or position takes every logged variant that agrees with all it says, even \
+when the logged name adds something the question did not mention: "cable lateral raises" takes \
+both "lateral raise cable" and "single arm lateral raise cable", and "barbell bench" never takes \
+a dumbbell one. Two lifts asked about take the names of both. Sharing words is not enough: \
 a calf press is not a leg press, and a dumbbell lift is not the barbell one. When the lift asked \
 about is not in the list, still call the tool, with the lift in exercise and an empty list here.
 Dates: for a relative window such as "last 12 weeks" or "past month", set last_n and last_unit \
@@ -124,7 +127,10 @@ PLAN_TOOL: dict[str, Any] = {
                     "logged_lifts": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Exact names from the list of logged lifts; [] if none is it",
+                        "description": "Every exact name from the list that is the lift asked "
+                        "about, also those that add equipment, an angle or single arm the question "
+                        "left out: bench takes incline bench press dumbbell, cable lateral raises "
+                        "takes single arm lateral raise cable; [] if none is it",
                     },
                     "since": {
                         "type": "string",

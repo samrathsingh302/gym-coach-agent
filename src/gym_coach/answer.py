@@ -189,7 +189,8 @@ def _converse(client: Any, model_id: str, messages: list[dict], usage: dict[str,
         modelId=model_id,
         system=[{"text": SYSTEM_PROMPT}],
         messages=messages,
-        inferenceConfig={"maxTokens": MAX_TOKENS},
+        # The same question should get the same answer twice.
+        inferenceConfig={"maxTokens": MAX_TOKENS, "temperature": 0},
     )
     usage["input_tokens"] += int(resp.get("usage", {}).get("inputTokens", 0))
     usage["output_tokens"] += int(resp.get("usage", {}).get("outputTokens", 0))
