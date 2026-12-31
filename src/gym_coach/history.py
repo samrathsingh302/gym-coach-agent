@@ -72,18 +72,30 @@ def _is_lift(asked: list[str], name: str) -> bool:
     )
 
 
+def matched_lifts(
+    sessions: list[Chunk], exercise: str | None = None, lifts: Collection[str] | None = None
+) -> list[str]:
+    """The logged names in ``sessions`` that ``select`` matched on; ``[]`` when no lift is named."""
+    names = lift_names(sessions)
+    if lifts is not None:
+        return [name for name in names if name in lifts]
+    asked = _words(exercise) if exercise else []
+    return [name for name in names if asked and _is_lift(asked, name)]
+
+
 def select(
     sessions: list[Chunk],
     since: str | None = None,
     until: str | None = None,
     exercise: str | None = None,
-    limit: int = DEFAULT_LIMIT,
+    limit: int | None = DEFAULT_LIMIT,
     lifts: Collection[str] | None = None,
 ) -> list[Chunk]:
     """Sessions in ``[since, until]`` (inclusive ``YYYY-MM-DD``, either open) that hold an
     exercise whose name holds every word of ``exercise`` (``_is_lift``); newest first, at most
-    ``limit``. Ties on a date keep a stable order by chunk id. ``lifts``, when not None, replaces
-    ``exercise``: a session must hold one of those exact logged names, so ``[]`` selects nothing."""
+    ``limit`` (None: all). Ties on a date keep a stable order by chunk id. ``lifts``, when not None,
+    replaces ``exercise``: a session must hold one of those exact logged names, so ``[]`` selects
+    nothing."""
     lo = epoch_days(since) if since else None
     hi = epoch_days(until) if until else None
     asked = _words(exercise) if exercise else []
