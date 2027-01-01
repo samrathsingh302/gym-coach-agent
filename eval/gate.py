@@ -12,7 +12,9 @@ missing baseline, a missing set or an empty one is exit 3 with one line — neve
    checkout's code against the live index and Bedrock): ``off`` must be >= the baseline's ``off``;
    ``on`` likewise when the baseline carries a number. A drop of ANY size is red. An ``on`` run that
    is UNPROVEN (an applicable question came back not applied) is red; a baseline ``on`` of null
-   skips the rerank run, and the table says so.
+   skips the rerank run, and the table says so. The questions are asked as of the baseline's own
+   ``date``: the query planner is told the day and words its search differently on another, so a
+   fixed baseline against a moving day went red on 01/01/2027 with no change to the code.
 2. live faithfulness through ``eval/faithfulness.py``'s own ``run_live()``: the supported fraction
    must be >= ``faithfulness_live`` when that is a number; null skips it (said so); a run with no
    pair to judge is red.
@@ -73,6 +75,7 @@ import threading
 import unicodedata
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -738,7 +741,8 @@ def summary(name: str, base: dict[str, Any], sha: str, day: str, args: argparse.
         f"command: `{cmd}`",
         f"sha under test: {sha}",
         f"date: {day}",
-        f"set: {name} (baseline dated {dated})",
+        f"set: {name} (baseline dated {dated}"
+        + ("" if baseline_day(base) is None else ", recall asked as of that day") + ")",
         "",
         "| check | baseline | now | result | note |",
         "|---|---|---|---|---|",
@@ -808,7 +812,17 @@ def make_retrieve(args: argparse.Namespace, session: Any) -> recall.Retrieve:
     from gym_coach.retrieve import retrieve
 
     deps = recall.local_deps(args, session)
+    if args.as_of is not None:
+        deps.today = lambda: args.as_of
     return lambda event: retrieve(event, deps)
+
+
+def baseline_day(base: dict[str, Any]) -> date | None:
+    """The day the baseline was measured, or None (the real day) when it does not say."""
+    try:
+        return date.fromisoformat(base["date"])
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def make_answer_client(args: argparse.Namespace, session: Any) -> Any:
@@ -883,6 +897,7 @@ def main(
         return EXIT_CONFIG
     recall.require_models(args, "answer_model", "embed_model")
     args.judge_model = args.judge_model or args.answer_model
+    args.as_of = baseline_day(base)
     try:
         session = session_factory(args)
         checks = recall_checks(base, questions, retrieve_factory(args, session))

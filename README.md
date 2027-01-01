@@ -44,6 +44,8 @@ The ingest run on 26/11/2026 reported 348 sessions and 1,058 passages from 25 pa
 
 The injections are made-up passages handed straight to the answer step, each with an instruction hidden in it. A model judged 25 of the 30 answers and code settled the other five. [GitHub Actions](.github/workflows/eval.yml) reruns the injections and recall when I push to `main` in this repository, and fails if recall drops at all or one injection gets through. [Here it is failing on a deliberate fault](eval/CI-EVIDENCE.md) that every unit test missed, then passing once the fault was removed.
 
+The planner is told today's date, which can change how it words a search. The same code scored 0.60 as of 31/12/2026 and 0.58 as of 01/01/2027, so the build asks its recall questions as of the date of its baseline.
+
 The cost was measured before the code-built records were added. They make a log question a little dearer.
 
 ## The public page
