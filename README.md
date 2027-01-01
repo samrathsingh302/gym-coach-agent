@@ -35,7 +35,7 @@ The ingest run on 26/11/2026 reported 348 sessions and 1,058 passages from 25 pa
 
 | number | value | script, with its main arguments | date |
 | --- | --- | --- | --- |
-| Questions about the log answered fully right, each fact checked | [12 of 12](eval/results/log-questions.md) it was improved on, [27 of 30](eval/results/log-questions.md) new ones | read against the log by a model that built none of it | 01/01/2027 |
+| Questions about the log answered fully right, each fact checked | [12 of 12](eval/results/log-questions.md) it was improved on, [27 of 30](eval/results/log-questions.md) new ones | read against the log by a separate session of the AI model that built it | 01/01/2027 |
 | Test questions answered from the right source, or rightly refused | 19 of 20 (11 of 20 before [a fix](eval/results/smoke-20.md)) | `scripts/smoke.py --questions eval/questions-20.jsonl` | 31/12/2026, the same on 01/01/2027 |
 | recall@5: share of the expected passages in the first five results, averaged over 18 questions | [0.60](eval/results/recall.md) | `eval/recall.py --set eval/questions-20.jsonl --k 5 --compare-rerank` | 31/12/2026 |
 | The same, with the reranker on | [0.77](eval/results/recall.md) | the same run | 31/12/2026 |
@@ -52,7 +52,7 @@ Anyone can open the page, so it is kept apart and capped.
 
 - **Its own data.** [Its own function](src/gym_coach/public.py) has [its own role, bucket and index](infra/public.tf), holding only the CC BY papers and the ten sample sessions published here. AWS permissions stop it reaching my full log.
 - **A hard cap on model spending.** USD 10 a month and USD 1 a day. The most an answer could cost is set aside before any model is called, and the question is turned away if that would pass a limit.
-- **Limits on use.** Ten questions a day for each visitor and two requests a second overall. An hour of traffic far above normal [switches the address off](src/gym_coach/fuse.py).
+- **Limits on use.** Ten questions a day for each visitor and about two requests a second overall. An hour of traffic far above normal [switches the address off](src/gym_coach/fuse.py).
 - **An off switch.** `scripts/public_switch.py off` closes it from the next question. If the switch cannot be read, the page is closed.
 - **Nothing kept.** Questions and answers are not stored. A visitor is counted by a scrambled form of their address, which is set to expire after two days.
 
@@ -86,7 +86,13 @@ terraform -chdir=infra plan
 terraform -chdir=infra apply
 ```
 
-**The public page** is deployed closed: it needs a signed request and its switch is off. To open yours, run `scripts/public_seed.py --bucket <its bucket>` after the ingest below, then `scripts/public_switch.py on`, then apply with `-var public_open=true`. Change the repository link in [page.py](src/gym_coach/page.py) to your own.
+**The public page** is deployed closed: it needs a signed request and its switch is off. To open yours, run these after the ingest below. The seed copies papers only when their licence is Creative Commons Attribution. First change the name, the number of papers and the repository link in [page.py](src/gym_coach/page.py) to your own.
+
+```powershell
+uv run python scripts/public_seed.py --bucket "gym-coach-public-data-$accountId"
+uv run python scripts/public_switch.py on
+terraform -chdir=infra apply -var public_open=true
+```
 
 **Ingest.** Put `data/hevy-workouts.csv` and `data/hevy-sets.csv` under your input folder. Convert your own export to the same columns as the [fixtures](tests/fixtures/). Both files need `hevy_id`. For papers, add `CORPUS.md`, `data/papers/MANIFEST.tsv` and `data/papers/text/<row>-<pmcid>.txt`. See the [example table and file layout](tests/test_chunk.py). Pass the region and bucket explicitly to override the ingest defaults.
 
@@ -117,7 +123,7 @@ Git contains ten sample sessions as [test fixtures](tests/fixtures/). My full lo
 
 - My full log is for one user. Its [function URL](infra/lambda.tf) requires IAM-authorised, signed requests. The public page sees ten sample sessions only, so it cannot answer most questions about my training.
 - The public page closes when its limits are reached, and when my AWS free plan ends on 03/05/2027.
-- Claude Haiku 4.5 writes the answers. The check proves each sentence cites a retrieved passage. It cannot tell whether the passage supports the sentence. In hand checks, some advice answers misstated a paper, including at least three that passed the 20-question test, and a few practice answers gave a wrong set or date. The code-built records fixed the faults we found in log answers. They do nothing for answers about papers.
+- Claude Haiku 4.5 writes the answers. The check proves each sentence cites a retrieved passage. It cannot tell whether the passage supports the sentence. In hand checks, some advice answers misstated a paper, including at least three that passed the 20-question test, and a few practice answers gave a wrong set or date. The code-built records fixed those log faults. In the 30 new log questions no answer stated anything false, but two were incomplete and one was refused when the log had the answer. The records do nothing for answers about papers.
 - The model can pick the wrong lift from the log, or miss a variant of it.
 - Search over the papers is the weakest part. Every missed passage in the recall figure is a paper passage.
 - The records cover every matching session, but the model itself reads at most the newest 40 and up to 30 more that hold a record. A question about a trend still rests on its own reading.
