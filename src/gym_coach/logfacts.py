@@ -329,12 +329,14 @@ def add_tied_days(
             ids.setdefault(e["date"], []).extend([e["id"]] if e["id"] in shown else [])
         named = [day for day in ids if _names_day(text, day)]
         left_out = [day for day in ids if day not in named]
+        if not left_out:  # also a lift only ever done at body weight: it has no heaviest days
+            continue
         weight_kg = f["heaviest"][0]["weight_kg"]
         only_cited = [
             i for i, s in enumerate(out)
             if _gives_weight(s["sentence"], weight_kg)
             and sum(not set(day_ids).isdisjoint(s["citations"]) for day_ids in ids.values()) > 1]
-        if not left_out or len(named) < 2 and not only_cited:
+        if len(named) < 2 and not only_cited:
             continue
         # With one lift, "your top weight" is as good as its number.
         if not (_gives_weight(text, weight_kg) or len(facts["lifts"]) == 1 and re.search(

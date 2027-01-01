@@ -410,6 +410,22 @@ def test_days_that_are_cited_but_never_written_are_named():
         assert len(said(got, reply)["answer"]) == 1
 
 
+def test_a_lift_only_ever_done_at_body_weight_is_answered():
+    log = [workout(i, f"2026-0{9 - i}-1{i}", (PRESS, "bw×10")) for i in (1, 2, 3)]
+    got = retrieve({"question": "q", "kind": "history", "exercise": PRESS}, make_deps(log))
+    assert got["facts"]["lifts"][0]["heaviest"] == []
+    out = said(got, f"You last did it on 2026-08-11, 10 reps [{log[0].id}].")
+    assert out["refused"] is False and len(out["answer"]) == 1
+
+
+def test_days_cited_by_a_sentence_without_the_weight_are_no_list_of_its_days():
+    log, got = tied(3)
+    i = [s.id for s in log]
+    out = said(got, f"The heaviest was 30 kg [{i[0]}]. "
+                    f"You trained it in summer [{i[0]}, {i[1]}, {i[2]}].")
+    assert len(out["answer"]) == 2
+
+
 @pytest.mark.parametrize("dates", [
     "2026-08-11, 2026-07-12 and 2026-06-13", "11/08/2026, 12/7/2026 and 13/06/2026",
     "11 August 2026, 12 July and 13th June 2026", "August 11, 2026, July 12 and Jun 13, 2026",
