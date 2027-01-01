@@ -120,3 +120,26 @@ def test_the_private_link_stays_signed_and_is_the_only_output_named_url():
              for n in re.findall(r'^output "(\w+)"', tf(p.name), re.MULTILINE)]
     assert "public_link" in names
     assert [n for n in names if n.lower().endswith("url")] == ["function_url"]
+
+
+def test_a_flood_shuts_the_address_through_a_role_that_can_do_nothing_else():
+    alarm = tf_block(TEXT, 'resource "aws_cloudwatch_metric_alarm" "public_flood"')
+    assert re.search(r"for_each = \{ Count = 1000, DataProcessed = 20000000 \}", alarm)
+    assert attr(alarm, "namespace") == '"AWS/ApiGateway"' and attr(alarm, "statistic") == '"Sum"'
+    assert attr(alarm, "period") == "3600" and attr(alarm, "evaluation_periods") == "1"
+    assert attr(alarm, "comparison_operator") == '"GreaterThanThreshold"'
+    assert attr(alarm, "dimensions") == "{ ApiId = aws_apigatewayv2_api.public.id }"
+    assert attr(alarm, "alarm_actions") == "[aws_lambda_function.public_fuse.arn]"
+    allowed = tf_block(TEXT, 'resource "aws_lambda_permission" "public_fuse"')
+    assert attr(allowed, "principal") == '"lambda.alarms.cloudwatch.amazonaws.com"'
+    assert attr(allowed, "source_arn") == "each.value.arn"
+    policy = tf_block(TEXT, 'data "aws_iam_policy_document" "public_fuse"')
+    assert list(zip(tf_list(policy, "actions"), tf_list(policy, "resources"), strict=True)) == [
+        (['"logs:CreateLogStream"', '"logs:PutLogEvents"'],
+         ['"${aws_cloudwatch_log_group.public_fuse.arn}:*"']),
+        (['"apigateway:PATCH"'], ["aws_apigatewayv2_api.public.arn"])]
+    function = tf_block(TEXT, 'resource "aws_lambda_function" "public_fuse"')
+    assert attr(function, "handler") == '"gym_coach.fuse.handler"'
+    assert attr(function, "role") == "aws_iam_role.public_fuse.arn"
+    api = tf_block(TEXT, 'resource "aws_apigatewayv2_api" "public"')
+    assert attr(api, "disable_execute_api_endpoint") == "false"

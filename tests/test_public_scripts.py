@@ -8,9 +8,11 @@ import json
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import boto3
 import pytest
+from botocore.stub import Stubber
 
-from gym_coach import public
+from gym_coach import fuse, public
 from gym_coach.models import Chunk
 from gym_coach.vectors import VectorIndex
 from tests.test_public import DAY, MONTH, NOW, FakeDynamo, event, make
@@ -192,14 +194,31 @@ def test_the_private_index_can_never_be_the_target(capsys):
 # --- the switch ---------------------------------------------------------------------------------
 
 
+class FakeGateway:
+    """API Gateway's two calls, over this page's API and another that must be left alone."""
+
+    def __init__(self, shut: bool = False) -> None:
+        self.apis = [{"Name": "another", "ApiId": "other1", "DisableExecuteApiEndpoint": False},
+                     {"Name": "gym-coach-public", "ApiId": "page1", "DisableExecuteApiEndpoint": shut}]
+        self.updates = []
+
+    def get_apis(self, MaxResults):
+        return {"Items": self.apis}
+
+    def update_api(self, ApiId, DisableExecuteApiEndpoint):
+        self.updates.append((ApiId, DisableExecuteApiEndpoint))
+        next(a for a in self.apis if a["ApiId"] == ApiId)[
+            "DisableExecuteApiEndpoint"] = DisableExecuteApiEndpoint
+
+
 def test_on_off_and_status_are_what_the_page_reads(capsys):
     deps, table, _ = make(switch=None)
     page = lambda: public.handle(event(method="GET", path="/"), deps)["body"]
     assert "class=\"closed\"" in page()
-    assert switch.main(["on"], client=table, now=NOW) == 0
+    assert switch.main(["on"], client=table, gateway=FakeGateway(), now=NOW) == 0
     assert "class=\"closed\"" not in page()
     assert "switch: on" in capsys.readouterr().out
-    assert switch.main(["off"], client=table, now=NOW) == 0
+    assert switch.main(["off"], client=table, gateway=FakeGateway(), now=NOW) == 0
     assert "class=\"closed\"" in page()
     assert "switch: off" in capsys.readouterr().out
 
@@ -208,18 +227,56 @@ def test_status_prints_the_month_and_the_day_and_writes_nothing(capsys):
     table = FakeDynamo({"S": "open"})
     table.set(MONTH, "spent", 3_210_000_000)
     table.set(DAY, "spent", 134_615_092)
-    assert switch.main(["status"], client=table, now=NOW) == 0
+    assert switch.main(["status"], client=table, gateway=FakeGateway(), now=NOW) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "switch: on", "this month (12/2026): USD 3.2100", "today (31/12/2026): USD 0.1346"]
+        "switch: on", "address: up", "this month (12/2026): USD 3.2100", "today (31/12/2026): USD 0.1346"]
     assert set(table.calls) == {"GetItem"}
-    assert switch.main(["status"], client=FakeDynamo(), now=datetime(2027, 1, 1, tzinfo=UTC)) == 0
+    assert switch.main(["status"], client=FakeDynamo(), gateway=FakeGateway(), now=datetime(2027, 1, 1, tzinfo=UTC)) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "switch: off", "this month (01/2027): USD 0.0000", "today (01/01/2027): USD 0.0000"]
+        "switch: off", "address: up", "this month (01/2027): USD 0.0000", "today (01/01/2027): USD 0.0000"]
 
 
 def test_a_switch_that_did_not_move_says_so(capsys):
     table = FakeDynamo({"S": "open"})
     table.down.add("PutItem")
-    assert switch.main(["off"], client=table, now=NOW) == 1
+    assert switch.main(["off"], client=table, gateway=FakeGateway(), now=NOW) == 1
     got = capsys.readouterr()
     assert "FAILED" in got.err and got.out == ""
+
+
+def test_shut_stops_the_model_first_and_then_the_address_and_on_puts_both_back(capsys):
+    table, gateway = FakeDynamo({"S": "open"}), FakeGateway()
+    assert switch.main(["shut"], client=table, gateway=gateway, now=NOW) == 0
+    assert gateway.updates == [("page1", True)]
+    assert capsys.readouterr().out.splitlines()[:2] == ["switch: off", "address: shut"]
+    assert switch.main(["on"], client=table, gateway=gateway, now=NOW) == 0
+    assert gateway.updates[1:] == [("page1", False)]
+    assert capsys.readouterr().out.splitlines()[:2] == ["switch: on", "address: up"]
+    table.down.add("PutItem")
+    assert switch.main(["shut"], client=table, gateway=gateway, now=NOW) == 1
+    assert "FAILED" in capsys.readouterr().err
+
+
+def test_off_and_status_never_touch_the_address():
+    gateway = FakeGateway(shut=True)
+    for do in ("off", "status"):
+        assert switch.main([do], client=FakeDynamo(), gateway=gateway, now=NOW) == 0
+    assert gateway.updates == []
+
+
+def test_the_fuse_only_ever_shuts_and_only_the_page(monkeypatch):
+    gateway = FakeGateway()
+    monkeypatch.setenv("PUBLIC_API_ID", "page1")
+    monkeypatch.setattr("boto3.client", lambda name: {"apigatewayv2": gateway}[name])
+    for anything in ({}, {"state": "OK"}, {"open": True}):
+        fuse.handler(anything)
+    assert gateway.updates == [("page1", True)] * 3
+
+
+def test_the_gateway_call_is_one_aws_knows():
+    client = boto3.client("apigatewayv2", region_name="eu-north-1", aws_access_key_id="x",
+                          aws_secret_access_key="x")
+    with Stubber(client) as stub:
+        stub.add_response("update_api", {}, {"ApiId": "page1", "DisableExecuteApiEndpoint": True})
+        fuse.shut(client, "page1")
+        stub.assert_no_pending_responses()

@@ -212,6 +212,7 @@ your own. <a href="https://github.com/samrathsingh302/gym-coach-agent">See how i
 </fieldset>
 <footer>
 <p>Questions are limited per visitor and are not saved. This is not medical advice.</p>
+<p>The papers are shared under Creative Commons Attribution licences. Each source links to its paper.</p>
 </footer>
 </main>
 <script>{_SCRIPT}</script>

@@ -198,6 +198,9 @@ resource "aws_lambda_function" "public" {
 resource "aws_apigatewayv2_api" "public" {
   name          = local.public_name
   protocol_type = "HTTP"
+
+  # The fuse sets this to true; an apply puts the address back.
+  disable_execute_api_endpoint = false
 }
 
 resource "aws_apigatewayv2_integration" "public" {
@@ -233,6 +236,86 @@ resource "aws_lambda_permission" "public" {
   function_name = aws_lambda_function.public.function_name
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_apigatewayv2_api.public.execution_arn}/*/*"
+}
+
+# --- the fuse -----------------------------------------------------------------------------------
+
+# The model cap does not cover gateway, Lambda and transfer charges, and a throttle is only a
+# target. So an hour far above normal use calls a function that switches the address off
+# (src/gym_coach/fuse.py). Use just under both limits all month adds about USD 4.
+resource "aws_cloudwatch_log_group" "public_fuse" {
+  name              = "/aws/lambda/${local.public_name}-fuse"
+  retention_in_days = 14
+}
+
+resource "aws_iam_role" "public_fuse" {
+  name               = "${local.public_name}-fuse-role"
+  assume_role_policy = data.aws_iam_policy_document.assume_lambda.json
+}
+
+data "aws_iam_policy_document" "public_fuse" {
+  statement {
+    sid       = "Logs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.public_fuse.arn}:*"]
+  }
+
+  statement {
+    sid       = "ShutTheAddress"
+    actions   = ["apigateway:PATCH"]
+    resources = [aws_apigatewayv2_api.public.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "public_fuse" {
+  name   = "${local.public_name}-fuse-policy"
+  role   = aws_iam_role.public_fuse.id
+  policy = data.aws_iam_policy_document.public_fuse.json
+}
+
+resource "aws_lambda_function" "public_fuse" {
+  function_name    = "${local.public_name}-fuse"
+  role             = aws_iam_role.public_fuse.arn
+  handler          = "gym_coach.fuse.handler"
+  runtime          = "python3.13"
+  architectures    = ["arm64"]
+  filename         = "${local.build_dir}/public.zip"
+  source_code_hash = filebase64sha256("${local.build_dir}/public.zip")
+  timeout          = 30
+  memory_size      = 256
+
+  environment {
+    variables = { PUBLIC_API_ID = aws_apigatewayv2_api.public.id }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.public_fuse, aws_iam_role_policy.public_fuse]
+}
+
+resource "aws_cloudwatch_metric_alarm" "public_flood" {
+  for_each = { Count = 1000, DataProcessed = 20000000 } # requests, and bytes, in one hour
+
+  alarm_name          = "${local.public_name}-${each.key}"
+  alarm_description   = "Far above normal use: shuts the public page's address."
+  namespace           = "AWS/ApiGateway"
+  metric_name         = each.key
+  dimensions          = { ApiId = aws_apigatewayv2_api.public.id }
+  statistic           = "Sum"
+  period              = 3600
+  evaluation_periods  = 1
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = each.value
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_lambda_function.public_fuse.arn]
+}
+
+resource "aws_lambda_permission" "public_fuse" {
+  for_each = aws_cloudwatch_metric_alarm.public_flood
+
+  statement_id  = "Alarm${each.key}"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.public_fuse.function_name
+  principal     = "lambda.alarms.cloudwatch.amazonaws.com"
+  source_arn    = each.value.arn
 }
 
 # Not named "…url": scripts/ask.py takes the one output that is, and signs questions to it.

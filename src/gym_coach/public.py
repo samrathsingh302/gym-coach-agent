@@ -188,7 +188,7 @@ TRIES = 5  # two visitors at once touch the same totals, and DynamoDB cancels on
 
 LIMIT_MESSAGES = {
     "visitor": "You have asked all your questions for today. Please come back tomorrow.",
-    "day": "The coach has reached its spending limit for today. Please come back tomorrow.",
+    "day": "The coach has reached its limit for now. Please try again later or tomorrow.",
     "month": "The coach has reached its spending limit for this month.",
 }
 
