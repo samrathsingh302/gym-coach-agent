@@ -238,7 +238,7 @@ def test_the_summary_names_the_set_the_sha_and_the_date_and_out_appends(tmp_path
     assert code == 0
     assert out.splitlines()[0] == f"## eval gate — set set-x — {DAY}"
     assert f"sha under test: {SHA}" in out and f"date: {DAY}" in out
-    assert "set: set-x (baseline dated 2026-11-20)" in out
+    assert "set: set-x (baseline dated 2026-11-20, recall asked as of that day)" in out
     assert "| check | baseline | now | result | note |" in out
     assert out_md.read_text(encoding="utf-8").strip() == out.strip()
     code, out = run(tmp_path, setup(tmp_path), argv=["--sha", "feedface"], capsys=capsys)
