@@ -23,6 +23,12 @@ thing there is: at most 3 below-threshold paper hits of the same dense query (``
 ``coaching`` with nothing), or, for a ``history`` filter that selected nothing, one dense query for
 the question over ``source = hevy`` with no date floor. Otherwise ``[]``.
 
+``facts`` (``gym_coach.logfacts``) are the records and dates of the matched lifts over EVERY session
+the filter matched, not only the newest 40; None for ``evidence``, for dense sessions and when no
+session matched. Every session id in them is a passage: ``history`` appends the ones the cap left
+out (at most ``HISTORY_FACT_SESSIONS``), and ``coaching`` swaps at most ``COACHING_FACT_SESSIONS``
+in past the first five. A session left out of both keeps its date in the facts, without its id.
+
 ``rerank: true`` (ticket 9a) reranks the thresholded paper list (the dense top ``top_k``) through
 ``gym_coach.rerank`` to the reranker's top ``RERANK_TOP_N``, the rest after in dense order: on
 ``evidence`` the passages; on ``coaching`` the paper list only, before ``coaching_order`` (sessions
@@ -51,7 +57,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
-from gym_coach import history, rerank
+from gym_coach import history, logfacts, rerank
 from gym_coach.embed import embed_query
 from gym_coach.models import Chunk, epoch_days
 from gym_coach.prompts import PLAN_TOOL, PLAN_TOOL_NAME, plan_message, plan_system
@@ -65,6 +71,8 @@ COACHING_MIN_PAPERS_IN_TOP5 = 2
 PLAN_MAX_TOKENS = 300
 NEAREST = 3
 RERANK_TOP_N = 5
+HISTORY_FACT_SESSIONS = 30
+COACHING_FACT_SESSIONS = 5
 
 
 def _last_sunday(year: int, month: int) -> date:
@@ -220,12 +228,47 @@ def _papers(
     return passing, below
 
 
-def _sessions(plan: dict[str, Any], deps: Deps) -> list[dict[str, Any]]:
-    chosen = history.select(
+def _is_filter(plan: dict[str, Any]) -> bool:
+    return bool(plan["since"] or plan["until"] or plan["exercise"] or plan["lifts"] is not None)
+
+
+def _sessions(plan: dict[str, Any], deps: Deps) -> tuple[list[Chunk], dict[str, Any] | None]:
+    """``(matched, facts)``: EVERY session of the plan's filter, newest first, and their facts."""
+    matched = history.select(
         history.load_sessions(deps.bucket, deps.s3), plan["since"], plan["until"], plan["exercise"],
-        lifts=plan["lifts"],
+        limit=None, lifts=plan["lifts"],
     )
-    return [_passage(c, None) for c in chosen]
+    if not _is_filter(plan):
+        return matched, None
+    names = plan["lifts"] or history.matched_lifts(matched, plan["exercise"], plan["lifts"])
+    return matched, logfacts.build(matched, names, plan["since"], plan["until"])
+
+
+def _missing(
+    facts: dict[str, Any] | None, matched: list[Chunk], passages: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    """The sessions the facts name that are not in ``passages``, the first ``limit`` of them."""
+    by_id = {c.id: c for c in matched}
+    shown = {p["id"] for p in passages}
+    named = logfacts.session_ids(facts) if facts else []
+    return [_passage(by_id[i], None) for i in named if i not in shown][:limit]
+
+
+def _swap_in(
+    passages: list[dict[str, Any]], extra: list[dict[str, Any]], facts: dict[str, Any] | None,
+    top_k: int,
+) -> list[dict[str, Any]]:
+    """``extra`` in the free places up to ``top_k``, then in place of the last sessions the facts do
+    not name, then of the last papers past the fifth. The first five passages never change."""
+    named = set(logfacts.session_ids(facts)) if facts else set()
+    papers = [i for i, p in enumerate(passages) if p["source"] == "paper"]
+    spare = [i for i, p in enumerate(passages) if p["source"] == "hevy" and p["id"] not in named]
+    places = [i for i in spare[::-1] + papers[:4:-1] if i >= 5]
+    free = max(top_k - len(passages), 0)
+    out = passages + extra[:free]
+    for i, p in zip(places, extra[free:]):
+        out[i] = p
+    return out
 
 
 def _new_rerank(requested: bool) -> dict[str, Any]:
@@ -298,10 +341,13 @@ def retrieve(event: dict[str, Any], deps: Deps) -> dict[str, Any]:
         plan["until"] = deps.today().isoformat()
 
     nearest: list[dict[str, Any]] = []
+    facts: dict[str, Any] | None = None
     record = _new_rerank(bool(event.get("rerank", False)))
     if plan["kind"] == "history":
-        if plan["since"] or plan["until"] or plan["exercise"] or plan["lifts"] is not None:
-            passages = _sessions(plan, deps)
+        if _is_filter(plan):
+            matched, facts = _sessions(plan, deps)
+            passages = [_passage(c, None) for c in matched[: history.DEFAULT_LIMIT]]
+            passages += _missing(facts, matched, passages, HISTORY_FACT_SESSIONS)
             if not passages:
                 # The filter selected nothing (e.g. a lift never logged): the nearest sessions by
                 # one dense query for the question, no date floor.
@@ -319,11 +365,22 @@ def retrieve(event: dict[str, Any], deps: Deps) -> dict[str, Any]:
     else:
         papers, below = _papers(plan["query"], top_k, deps, usage)
         papers = _rerank_papers(question, papers, deps, usage, record)
-        passages = coaching_order(_sessions(plan, deps), papers, top_k)
+        matched, facts = _sessions(plan, deps)
+        newest = [_passage(c, None) for c in matched[: history.DEFAULT_LIMIT]]
+        passages = coaching_order(newest, papers, top_k)
+        extra = _missing(facts, matched, passages, COACHING_FACT_SESSIONS)
+        passages = _swap_in(passages, extra, facts, top_k)
         nearest = [] if passages else below
+
+    if facts:
+        shown = {p["id"] for p in passages}
+        logfacts.cite_only(facts, shown)
+        facts["shown"] = sum(c.id in shown for c in matched)
 
     return {
         "passages": passages,
+        # Records and dates worked out over every matched session; None when there are none.
+        "facts": facts,
         # Only when passages is empty: at most NEAREST candidates that did not qualify.
         "nearest": nearest,
         "plan": plan,
