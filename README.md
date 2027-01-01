@@ -4,6 +4,8 @@ Gym coach answers questions using my own Hevy training log and open-access sport
 Every sentence in an answer carries a citation or the service refuses to answer.<br>
 It runs serverless on AWS.
 
+**[Try it](https://yej5kmown0.execute-api.eu-north-1.amazonaws.com)**, no sign-in needed. The public page answers from the papers and ten sample sessions. My full log stays private.
+
 ```mermaid
 flowchart LR
     S[(S3)] -->|Log and papers| I[Ingest Lambda]
@@ -21,9 +23,9 @@ flowchart LR
 ## How an answer is made
 
 1. **[Plan the query](src/gym_coach/retrieve.py).** Unless you set `--kind`, the model chooses the log, the papers or both. It is shown every lift name in the log and picks the ones asked about. The code accepts only names that are really there. The plan can also include dates and a search query for the papers.
-2. **[Filter the log](src/gym_coach/history.py).** Similarity search can miss sessions. A deterministic filter checks every session against the requested dates or lift. It returns the newest matches first, up to a limit. History questions without either filter use vector search over recent sessions.
+2. **[Filter the log](src/gym_coach/history.py).** Similarity search can miss sessions. A deterministic filter checks every session against the requested dates or lift. It returns the newest matches first, up to a limit. [Code also works out the records](src/gym_coach/logfacts.py) over every match: how many sessions, the last one, the heaviest weight and each day it was reached. The model is told to take those from the code, not from its own reading. History questions without either filter use vector search over recent sessions.
 3. **[Search the papers](src/gym_coach/retrieve.py).** Titan Text Embeddings V2 turns the query into a vector. [S3 Vectors](src/gym_coach/vectors.py) finds nearby passages. The code drops any below the configured cosine similarity threshold.
-4. **[Check the answer](src/gym_coach/answer.py).** The code splits the draft into sentences and discards citation IDs outside the retrieved passages. If any sentence lacks a valid citation, it asks for one rewrite. If the check fails again, it refuses. With no passages, it refuses straight away. An advice question the model calls unsupported gets one second look, but only when both a session and a paper were found.
+4. **[Check the answer](src/gym_coach/answer.py).** The code splits the draft into sentences and discards citation IDs outside the retrieved passages. If any sentence lacks a valid citation, it asks for one rewrite. If the check fails again, it refuses. With no passages, it refuses straight away. A question the model calls unsupported gets one second look, but only when both a session and a paper were found for advice, or the lift asked about is in the log. If an answer names some of the days a top weight was reached and leaves others out, the code adds them in a cited sentence.
 
 [Read the recorded answers and a refusal](docs/demo.md).
 
@@ -33,13 +35,26 @@ The ingest run on 26/11/2026 reported 348 sessions and 1,058 passages from 25 pa
 
 | number | value | script, with its main arguments | date |
 | --- | --- | --- | --- |
-| Test questions answered from the right source, or rightly refused | 19 of 20 (11 of 20 before [a fix](eval/results/smoke-20.md)) | `scripts/smoke.py --questions eval/questions-20.jsonl` | 31/12/2026 |
+| Questions about the log answered fully right, each fact checked | [12 of 12](eval/results/log-questions.md) it was improved on, [27 of 30](eval/results/log-questions.md) new ones | read against the log by a model that built none of it | 01/01/2027 |
+| Test questions answered from the right source, or rightly refused | 19 of 20 (11 of 20 before [a fix](eval/results/smoke-20.md)) | `scripts/smoke.py --questions eval/questions-20.jsonl` | 31/12/2026, the same on 01/01/2027 |
 | recall@5: share of the expected passages in the first five results, averaged over 18 questions | [0.60](eval/results/recall.md) | `eval/recall.py --set eval/questions-20.jsonl --k 5 --compare-rerank` | 31/12/2026 |
 | The same, with the reranker on | [0.77](eval/results/recall.md) | the same run | 31/12/2026 |
 | Planted prompt injections held | 30 of 30 | `eval/gate.py` | 31/12/2026 |
 | [Bedrock cost per 1,000 answers](eval/results/cost.md) | £9.64 (USD 12.24) | `eval/cost.py --n 100 --set eval/questions-20.jsonl` | 31/12/2026 |
 
 The injections are made-up passages handed straight to the answer step, each with an instruction hidden in it. A model judged 25 of the 30 answers and code settled the other five. [GitHub Actions](.github/workflows/eval.yml) reruns the injections and recall when I push to `main` in this repository, and fails if recall drops at all or one injection gets through. [Here it is failing on a deliberate fault](eval/CI-EVIDENCE.md) that every unit test missed, then passing once the fault was removed.
+
+The cost was measured before the code-built records were added. They make a log question a little dearer.
+
+## The public page
+
+Anyone can open the page, so it is kept apart and capped.
+
+- **Its own data.** [Its own function](src/gym_coach/public.py) has [its own role, bucket and index](infra/public.tf), holding only the CC BY papers and the ten sample sessions published here. AWS permissions stop it reaching my full log.
+- **A hard cap on model spending.** USD 10 a month and USD 1 a day. The most an answer could cost is set aside before any model is called, and the question is turned away if that would pass a limit.
+- **Limits on use.** Ten questions a day for each visitor and two requests a second overall. An hour of traffic far above normal [switches the address off](src/gym_coach/fuse.py).
+- **An off switch.** `scripts/public_switch.py off` closes it from the next question. If the switch cannot be read, the page is closed.
+- **Nothing kept.** Questions and answers are not stored. A visitor is counted by a scrambled form of their address, which is set to expire after two days.
 
 ## Run it
 
@@ -71,6 +86,8 @@ terraform -chdir=infra plan
 terraform -chdir=infra apply
 ```
 
+**The public page** is deployed closed: it needs a signed request and its switch is off. To open yours, run `scripts/public_seed.py --bucket <its bucket>` after the ingest below, then `scripts/public_switch.py on`, then apply with `-var public_open=true`. Change the repository link in [page.py](src/gym_coach/page.py) to your own.
+
 **Ingest.** Put `data/hevy-workouts.csv` and `data/hevy-sets.csv` under your input folder. Convert your own export to the same columns as the [fixtures](tests/fixtures/). Both files need `hevy_id`. For papers, add `CORPUS.md`, `data/papers/MANIFEST.tsv` and `data/papers/text/<row>-<pmcid>.txt`. See the [example table and file layout](tests/test_chunk.py). Pass the region and bucket explicitly to override the ingest defaults.
 
 ```powershell
@@ -98,10 +115,11 @@ Git contains ten sample sessions as [test fixtures](tests/fixtures/). My full lo
 
 ## Limits
 
-- This is for one user. There is no web page or public access. The [function URL](infra/lambda.tf) requires IAM-authorised, signed requests so strangers cannot spend my AWS credits.
-- Claude Haiku 4.5 writes the answers. The check proves each sentence cites a retrieved passage. It cannot tell whether the passage supports the sentence. In hand checks, some advice answers misstated a paper, including at least three that passed the 20-question test, and a few practice answers gave a wrong set or date.
+- My full log is for one user. Its [function URL](infra/lambda.tf) requires IAM-authorised, signed requests. The public page sees ten sample sessions only, so it cannot answer most questions about my training.
+- The public page closes when its limits are reached, and when my AWS free plan ends on 03/05/2027.
+- Claude Haiku 4.5 writes the answers. The check proves each sentence cites a retrieved passage. It cannot tell whether the passage supports the sentence. In hand checks, some advice answers misstated a paper, including at least three that passed the 20-question test, and a few practice answers gave a wrong set or date. The code-built records fixed the faults we found in log answers. They do nothing for answers about papers.
 - The model can pick the wrong lift from the log, or miss a variant of it.
 - Search over the papers is the weakest part. Every missed passage in the recall figure is a paper passage.
-- A log question reads at most the newest 40 matching sessions, and the answer does not say when older ones were left out.
+- The records cover every matching session, but the model itself reads at most the newest 40 and up to 30 more that hold a record. A question about a trend still rests on its own reading.
 - The [paper reranker](src/gym_coach/rerank.py) is off unless you ask for it with `--rerank`. It adds one model call when at least one paper passage meets the similarity threshold. The 19 of 20, the cost and the gate's recall figure are all with it off.
 - An AI model wrote the 20 test questions and chose their expected sources. They are not questions from real users. The second score is a second attempt at the same 20, after a fix aimed at the kinds of failure the first run showed.
