@@ -202,6 +202,9 @@ class FakeGateway:
                      {"Name": "gym-coach-public", "ApiId": "page1", "DisableExecuteApiEndpoint": shut}]
         self.updates = []
 
+    def set_alarm_state(self, AlarmName, StateValue, StateReason):
+        self.updates.append((AlarmName, StateValue))
+
     def get_apis(self, MaxResults):
         return {"Items": self.apis}
 
@@ -215,7 +218,8 @@ def test_on_off_and_status_are_what_the_page_reads(capsys):
     deps, table, _ = make(switch=None)
     page = lambda: public.handle(event(method="GET", path="/"), deps)["body"]
     assert "class=\"closed\"" in page()
-    assert switch.main(["on"], client=table, gateway=FakeGateway(), now=NOW) == 0
+    assert switch.main(["on"], client=table, gateway=FakeGateway(), alarms=FakeGateway(),
+                       now=NOW) == 0
     assert "class=\"closed\"" not in page()
     assert "switch: on" in capsys.readouterr().out
     assert switch.main(["off"], client=table, gateway=FakeGateway(), now=NOW) == 0
@@ -249,12 +253,15 @@ def test_shut_stops_the_model_first_and_then_the_address_and_on_puts_both_back(c
     assert switch.main(["shut"], client=table, gateway=gateway, now=NOW) == 0
     assert gateway.updates == [("page1", True)]
     assert capsys.readouterr().out.splitlines()[:2] == ["switch: off", "address: shut"]
-    assert switch.main(["on"], client=table, gateway=gateway, now=NOW) == 0
-    assert gateway.updates[1:] == [("page1", False)]
+    assert switch.main(["on"], client=table, gateway=gateway, alarms=gateway, now=NOW) == 0
+    # The fuse is re-armed before the address is back, under the names infra/public.tf gives.
+    assert gateway.updates[1:] == [("gym-coach-public-Count", "OK"),
+                                   ("gym-coach-public-DataProcessed", "OK"), ("page1", False)]
     assert capsys.readouterr().out.splitlines()[:2] == ["switch: on", "address: up"]
     table.down.add("PutItem")
+    before = list(gateway.updates)
     assert switch.main(["shut"], client=table, gateway=gateway, now=NOW) == 1
-    assert "FAILED" in capsys.readouterr().err
+    assert "FAILED" in capsys.readouterr().err and gateway.updates == before  # the switch is first
 
 
 def test_off_and_status_never_touch_the_address():

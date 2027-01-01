@@ -8,8 +8,9 @@ the next question. While it is absent or anything but ``open``, the page is clos
 enough by itself: Terraform's ``public_open`` decides whether an unsigned visitor gets in at all.
 
 ``off`` leaves the page up, saying it is closed. ``shut`` also switches the web address itself off,
-as the fuse does in a flood (``gym_coach.fuse``), so no visit reaches or costs anything here.
-``on`` puts the address back.
+as the fuse does in a flood (``gym_coach.fuse``), so no visit reaches anything here.
+``on`` puts the address back and resets the fuse's alarms, which act only when they change, so a
+flood still going on trips it again.
 
 The totals are this month's and today's (UTC), and count questions being answered now at their
 worst case.
@@ -28,6 +29,7 @@ from gym_coach.public import NANO, OPEN, SWITCH_KEY, day_key, month_key
 
 DEFAULT_TABLE = "gym-coach-public"  # infra/public.tf
 API_NAME = "gym-coach-public"
+ALARMS = ("gym-coach-public-Count", "gym-coach-public-DataProcessed")
 
 
 def _api(gateway: Any) -> dict[str, Any]:
@@ -56,7 +58,7 @@ def status(client: Any, gateway: Any, table: str, now: datetime) -> list[str]:
 
 
 def main(argv: Sequence[str] | None = None, client: Any = None, gateway: Any = None,
-         now: datetime | None = None) -> int:
+         alarms: Any = None, now: datetime | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("do", choices=("on", "off", "shut", "status"))
     p.add_argument("--profile", default="gym-coach")
@@ -69,13 +71,18 @@ def main(argv: Sequence[str] | None = None, client: Any = None, gateway: Any = N
 
             session = boto3.Session(profile_name=args.profile, region_name=args.region)
             client, gateway = session.client("dynamodb"), session.client("apigatewayv2")
+            alarms = session.client("cloudwatch")
         if args.do != "status":
             client.put_item(TableName=args.table, Item={
                 "pk": {"S": SWITCH_KEY}, "state": {"S": OPEN if args.do == "on" else "closed"}})
         if args.do == "shut":
             shut(gateway, _api(gateway)["ApiId"])
-        elif args.do == "on" and _api(gateway).get("DisableExecuteApiEndpoint"):
-            gateway.update_api(ApiId=_api(gateway)["ApiId"], DisableExecuteApiEndpoint=False)
+        elif args.do == "on":
+            for name in ALARMS:  # before the address is up, so the fuse is never spent while it is
+                alarms.set_alarm_state(AlarmName=name, StateValue="OK",
+                                       StateReason="public_switch.py on")
+            if _api(gateway).get("DisableExecuteApiEndpoint"):
+                gateway.update_api(ApiId=_api(gateway)["ApiId"], DisableExecuteApiEndpoint=False)
         print("\n".join(status(client, gateway, args.table, now or datetime.now(UTC))))
     except Exception as exc:  # one line, and never a claim that the switch moved
         print(f"public_switch: FAILED, check with status: {exc}", file=sys.stderr)

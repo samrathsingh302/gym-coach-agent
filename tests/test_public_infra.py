@@ -126,6 +126,8 @@ def test_a_flood_shuts_the_address_through_a_role_that_can_do_nothing_else():
     alarm = tf_block(TEXT, 'resource "aws_cloudwatch_metric_alarm" "public_flood"')
     assert re.search(r"for_each = \{ Count = 1000, DataProcessed = 20000000 \}", alarm)
     assert attr(alarm, "namespace") == '"AWS/ApiGateway"' and attr(alarm, "statistic") == '"Sum"'
+    assert attr(alarm, "metric_name") == "each.key"
+    assert attr(alarm, "alarm_name") == '"${local.public_name}-${each.key}"'
     assert attr(alarm, "period") == "3600" and attr(alarm, "evaluation_periods") == "1"
     assert attr(alarm, "comparison_operator") == '"GreaterThanThreshold"'
     assert attr(alarm, "dimensions") == "{ ApiId = aws_apigatewayv2_api.public.id }"
