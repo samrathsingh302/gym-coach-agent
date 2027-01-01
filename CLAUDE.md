@@ -15,6 +15,7 @@ Spec: `C:\Users\samra\OneDrive\dev\life\career\b1\SPEC.md` (SIGNED 05/11/2026). 
 - The full Hevy export is never committed without Samrath's say-so (SPEC.md §4); `data/` and `*.csv` are git-ignored.
 - £0 out of pocket: stop and ask before anything that could bill, and if credits fall below $50 (SPEC.md §6). Never OpenSearch Serverless (SPEC.md §4).
 - No secrets or AWS keys in the repo.
+- The public page is open. `terraform apply` closes it unless given `-var public_open=true`. Open it again only on Samrath's word. To close it: `uv run python scripts/public_switch.py off` (or `shut` in a flood).
 
 ## State
 - Current state = newest dated handoff in `vault\dev\repos\gym-coach-agent\handoffs\`; tasks in `vault\dev\repos\gym-coach-agent\tasks.md`.
