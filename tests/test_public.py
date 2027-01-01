@@ -253,7 +253,7 @@ def test_anything_but_exactly_open_is_closed(switch):
     assert '<body class="closed">' in CLOSED_PAGE and '<body class="closed">' not in PAGE
 
 
-@pytest.mark.parametrize("key, cap, word", [(DAY, 1, "today"), (MONTH, 10, "month")])
+@pytest.mark.parametrize("key, cap, word", [(DAY, 1, "later or tomorrow"), (MONTH, 10, "month")])
 def test_a_spending_cap_holds_to_the_last_nano_dollar(key, cap, word):
     deps, table, bedrock = make()
     table.set(key, "spent", cap * public.NANO - public.RESERVE + 1)
